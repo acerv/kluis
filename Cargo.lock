@@ -1108,6 +1108,7 @@ version = "1.2.1"
 dependencies = [
  "caps",
  "hakoniwa",
+ "ignore",
  "indexmap 2.14.2",
  "libc",
  "nix 0.32.0",
@@ -1116,7 +1117,6 @@ dependencies = [
  "seccompiler",
  "tempfile",
  "thiserror 2.0.21",
- "walkdir",
 ]
 
 [[package]]

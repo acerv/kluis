@@ -7,11 +7,12 @@ use std::collections::HashMap;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use ignore::{DirEntry, WalkBuilder, WalkState};
 use nix::unistd::Uid;
 use rustix::fs::{access, openat, renameat_with, Access, Mode, OFlags, RenameFlags, CWD};
 use rustix::io::Errno;
-use walkdir::WalkDir;
 
 use crate::mountinfo::{read_mountinfo, remote_points};
 use crate::mounts::{checked, path_or_canon_denied, resolve_denied, Hidden};
@@ -230,6 +231,9 @@ impl GitScan {
 /// Commands can make a folder unreadable (`chmod 300`) and still use a
 /// `.git` inside it by name, so a folder that cannot be read is reported,
 /// not skipped.
+///
+/// The folders are read in parallel: large trees, such as build outputs,
+/// would otherwise slow down the start and every prompt.
 pub(crate) fn collect_git(
     root: &Path,
     canon_root: &Path,
@@ -241,55 +245,107 @@ pub(crate) fn collect_git(
     if !std::fs::metadata(root).is_ok_and(|m| m.is_dir()) {
         return;
     }
-    let mut it = WalkDir::new(root).into_iter();
-    while let Some(entry) = it.next() {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err) => {
-                let path = err.path().unwrap_or(root);
-                // The first one is enough to act on: commands could create
-                // any number of them.
-                if scan.unchecked.is_none() && writable_by_commands(path) {
-                    let cause = err
-                        .io_error()
-                        .map_or_else(|| err.to_string(), ToString::to_string);
-                    scan.unchecked = Some(SandboxError::at(
-                        path,
-                        format_args!(
-                            "{cause}: a command could hide a .git there; make it \
-                             readable or hide it"
-                        ),
-                    ));
+    let filter = GitFilter {
+        root: root.to_path_buf(),
+        canon_root: canon_root.to_path_buf(),
+        denied: denied.to_vec(),
+        hidden: hidden.to_vec(),
+        found: Arc::default(),
+    };
+    let found = Arc::clone(&filter.found);
+    // Kept from an earlier root: no need to check the folders of this one.
+    let unchecked = Mutex::new(scan.unchecked.take());
+    WalkBuilder::new(root)
+        .standard_filters(false)
+        .filter_entry(move |entry| filter.keep(entry))
+        .build_parallel()
+        .run(|| {
+            Box::new(|entry| {
+                if let Err(err) = entry {
+                    let path = error_path(&err).unwrap_or(root);
+                    // The first one is enough to act on: commands could
+                    // create any number of them.
+                    let mut unchecked = lock(&unchecked);
+                    if unchecked.is_none() && writable_by_commands(path) {
+                        *unchecked = Some(unreadable(path, &err));
+                    }
                 }
-                continue;
-            }
-        };
-        if entry.depth() == 0 {
-            continue;
-        }
-        let path = entry.path();
+                WalkState::Continue
+            })
+        });
+    scan.unchecked = unchecked
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner);
+    let found = std::mem::take(&mut *lock(&found));
+    scan.found.extend(
+        found
+            .into_iter()
+            .filter(|path| path.exists() && !writable.contains(&path)),
+    );
+    // In the same order whatever thread found each.
+    scan.found.sort();
+}
+
+/// What the walk below `root` enters. It runs before a folder is read,
+/// unlike the visitor, so a `.git` is recorded but never read, and folders
+/// commands cannot reach, below `denied` paths or `hidden` mounts (as on a
+/// network filesystem), are never touched.
+struct GitFilter {
+    root: PathBuf,
+    canon_root: PathBuf,
+    denied: Vec<Hidden>,
+    hidden: Vec<PathBuf>,
+    /// Each `.git` met, even at a denied path.
+    found: Arc<Mutex<Vec<PathBuf>>>,
+}
+
+impl GitFilter {
+    fn keep(&self, entry: &DirEntry) -> bool {
         if entry.file_name() == ".git" {
-            if path.exists() && !writable.iter().any(|w| *w == path) {
-                scan.found.push(path.to_path_buf());
-            }
-            if entry.file_type().is_dir() {
-                it.skip_current_dir();
-            }
-            continue;
+            lock(&self.found).push(entry.path().to_path_buf());
+            return false;
+        }
+        if !entry.file_type().is_some_and(|t| t.is_dir()) {
+            return true;
         }
         // Real directories (not symlinks) have canonical paths under
         // `canon_root` without needing another syscall.
-        if entry.file_type().is_dir()
-            && (hidden.iter().any(|mount| mount == path)
-                || !denied.is_empty()
-                    && path.strip_prefix(root).is_ok_and(|rel| {
-                        let canon = canon_root.join(rel);
-                        path_or_canon_denied(path, &canon, denied)
-                    }))
-        {
-            it.skip_current_dir();
-        }
+        let path = entry.path();
+        let unreachable = self.hidden.iter().any(|mount| mount == path)
+            || !self.denied.is_empty()
+                && path.strip_prefix(&self.root).is_ok_and(|rel| {
+                    let canon = self.canon_root.join(rel);
+                    path_or_canon_denied(path, &canon, &self.denied)
+                });
+        !unreachable
     }
+}
+
+/// `mutex` locked, even if a thread panicked while holding it.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The path an error of the walk is about.
+fn error_path(err: &ignore::Error) -> Option<&Path> {
+    match err {
+        ignore::Error::WithPath { path, .. } => Some(path),
+        ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => {
+            error_path(err)
+        }
+        _ => None,
+    }
+}
+
+/// The error for `path`, which `err` kept from being read.
+fn unreadable(path: &Path, err: &ignore::Error) -> SandboxError {
+    let cause = err
+        .io_error()
+        .map_or_else(|| err.to_string(), ToString::to_string);
+    SandboxError::at(
+        path,
+        format_args!("{cause}: a command could hide a .git there; make it readable or hide it"),
+    )
 }
 
 /// Whether commands could have written into `path`, which could not be
