@@ -64,6 +64,30 @@ fn existing_repositories_stay() {
 }
 
 #[test]
+fn repositories_the_guard_found_are_kept_read_only_until_forgotten() {
+    // Looking for them again takes long in large trees.
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    let known = repository(&dir);
+    let sandbox = Sandbox::new().allow_write(&dir);
+    let guard = GitGuard::new(&sandbox).unwrap();
+    assert_eq!(guard.repositories(), std::slice::from_ref(&known));
+
+    let new = repository(&dir.join("sub"));
+    let listed = |sandbox: &Sandbox, path: &Path| {
+        let text = sandbox.describe().unwrap();
+        text.lines().any(|line| Path::new(line.trim()) == path)
+    };
+    let mut sandbox = sandbox.with_git_entries(guard.repositories());
+    assert!(listed(&sandbox, &known));
+    assert!(!listed(&sandbox, &new));
+
+    sandbox.forget_git_entries();
+    assert!(listed(&sandbox, &known));
+    assert!(listed(&sandbox, &new));
+}
+
+#[test]
 fn git_file_is_disabled() {
     // A `.git` file sends git to a repository anywhere.
     let dir = tempfile::tempdir().unwrap();

@@ -55,9 +55,17 @@ impl Sandbox {
         let allowed: Vec<&Path> = all.iter().map(|(path, _)| path.as_path()).collect();
         let mountinfo = read_mountinfo()?;
 
+        let scanned;
+        let git = match &self.git_entries {
+            Some(entries) => entries,
+            None => {
+                scanned = git_entries(&shown, &all, &allowed, &denied, &mountinfo)?;
+                &scanned
+            }
+        };
         let mut ro_paths = IndexSet::new();
-        for git in git_entries(&shown, &all, &allowed, &denied, &mountinfo)? {
-            resolve_read_only(&shown, &git, false, &mut ro_paths)?;
+        for git in git {
+            resolve_read_only(&shown, git, false, &mut ro_paths)?;
         }
         for path in &self.read_only {
             resolve_read_only(&shown, path, true, &mut ro_paths)?;

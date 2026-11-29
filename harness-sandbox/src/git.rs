@@ -130,6 +130,14 @@ impl GitGuard {
         Ok(guard)
     }
 
+    /// The repositories found when the guard started, for
+    /// [`Sandbox::with_git_entries`].
+    pub fn repositories(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<_> = self.known.keys().cloned().collect();
+        paths.sort();
+        paths
+    }
+
     /// Rename each `.git` that appeared since the guard started.
     ///
     /// A `.git` that is a symbolic link in a writable folder itself cannot

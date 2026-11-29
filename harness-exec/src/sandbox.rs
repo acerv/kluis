@@ -132,9 +132,12 @@ impl SandboxExecutor {
     ///
     /// A worker that dies is started again on the next call, only while its
     /// program is still the same file.
-    pub fn new(config: SandboxConfig) -> Result<Self, ExecError> {
+    pub fn new(mut config: SandboxConfig) -> Result<Self, ExecError> {
         let program = file_id(&config.program)?;
         let worker = spawn_worker(&config, program)?;
+        // The `.git` found before the start may have changed by the time a
+        // worker starts again.
+        config.sandbox.forget_git_entries();
         Ok(Self {
             config,
             program,

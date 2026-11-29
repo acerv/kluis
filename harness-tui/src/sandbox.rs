@@ -92,7 +92,7 @@ pub fn executor(args: &Args, cwd: &Path) -> Result<(Executor, GitGuard), Error> 
 
     let git_guard = GitGuard::new(&sandbox)?;
     let executor = Executor::sandbox(SandboxConfig {
-        sandbox,
+        sandbox: sandbox.with_git_entries(git_guard.repositories()),
         program: exe,
         args: worker_args(args),
         cwd: cwd.to_path_buf(),

@@ -64,6 +64,8 @@ pub struct Sandbox {
     network: Network,
     max_processes: Option<u64>,
     max_tmp_size: Option<u64>,
+    /// The `.git` of the writable folders, when already found.
+    git_entries: Option<Vec<PathBuf>>,
 }
 
 /// Core file size limit of commands, in bytes: see [`Sandbox::container`].
@@ -196,6 +198,21 @@ impl Sandbox {
     pub fn max_tmp_size(mut self, bytes: u64) -> Self {
         self.max_tmp_size = Some(bytes);
         self
+    }
+
+    /// Keep read-only the `.git` that the [`GitGuard`] of this sandbox has
+    /// just found ([`GitGuard::repositories`]) instead of looking for them
+    /// again, which takes long in large trees. Only until
+    /// [`Sandbox::forget_git_entries`]: they change once commands run.
+    pub fn with_git_entries(mut self, entries: Vec<PathBuf>) -> Self {
+        self.git_entries = Some(entries);
+        self
+    }
+
+    /// Look for the `.git` of the writable folders again, for each
+    /// container made from now on.
+    pub fn forget_git_entries(&mut self) {
+        self.git_entries = None;
     }
 
     /// A container showing only the allowed paths, at the same place, plus
