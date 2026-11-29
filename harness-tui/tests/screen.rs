@@ -317,7 +317,7 @@ fn diff_panel_shows_changes_and_keeps_the_output() {
     term.type_text("/thinking\r");
     term.wait_for("thinking: default");
     term.type_text("/diff\r");
-    term.wait_for("No changes since the session started");
+    term.wait_for("No changes");
     term.type_text("/diff\r");
     term.wait_for(PROMPT);
     std::fs::write(&file, "one\ntwo\n").unwrap();

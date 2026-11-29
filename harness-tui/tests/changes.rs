@@ -168,6 +168,156 @@ async fn watcher_answers_scans_and_diffs() {
     }
 }
 
+#[tokio::test]
+async fn followed_changes_are_told_once_without_asking() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    put(&root.join("a.txt"), "a\n");
+    let mut watcher = Watcher::spawn(root.to_owned()).unwrap();
+    watcher.follow(true);
+    assert!(files(next(&mut watcher).await).is_empty());
+
+    put(&root.join("a.txt"), "b\n");
+    assert_eq!(
+        files(next(&mut watcher).await),
+        vec![change("a.txt", ChangeKind::Modified, Some((1, 1)))]
+    );
+    let again = tokio::time::timeout(Duration::from_millis(1500), watcher.next());
+    assert!(again.await.is_err());
+}
+
+#[tokio::test]
+async fn followed_changes_are_told_while_diffs_are_asked() {
+    // As moving in the list does, faster than the files are looked at.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    put(&root.join("a.txt"), "a\n");
+    let mut watcher = Watcher::spawn(root.to_owned()).unwrap();
+    watcher.follow(true);
+    assert!(files(next(&mut watcher).await).is_empty());
+
+    put(&root.join("a.txt"), "b\n");
+    for _ in 0..20 {
+        watcher.diff(PathBuf::from("a.txt"));
+        let update = tokio::time::timeout(Duration::from_millis(200), watcher.next());
+        if let Ok(Some(update @ ChangesUpdate::Files { .. })) = update.await {
+            assert_eq!(
+                files(update),
+                vec![change("a.txt", ChangeKind::Modified, Some((1, 1)))]
+            );
+            return;
+        }
+    }
+    panic!("the changed files were not told");
+}
+
+/// Run git with `args` in `dir`, away from the configuration of the user.
+fn git(dir: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(["-c", "user.name=kl", "-c", "user.email=kl@example.com"])
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+/// A git repository at `dir` with `files` committed.
+fn repository(dir: &Path, files: &[(&str, &str)]) {
+    git(dir, &["init", "-q"]);
+    for (path, text) in files {
+        put(&dir.join(path), text);
+    }
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-qm", "start"]);
+}
+
+#[tokio::test]
+async fn in_a_repository_changes_are_the_ones_the_index_does_not_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let committed = [
+        ("a.txt", "a\nb\n"),
+        ("b.txt", "b\n"),
+        (".gitignore", "target/\n"),
+    ];
+    repository(root, &committed);
+    // Before the watcher starts: shown too.
+    put(&root.join("a.txt"), "a\nB\n");
+    let mut watcher = Watcher::spawn(root.to_owned()).unwrap();
+    fs::remove_file(root.join("b.txt")).unwrap();
+    put(&root.join("new.txt"), "n\n");
+    put(&root.join("target/out.o"), "o\n");
+    watcher.scan();
+    assert_eq!(
+        files(next(&mut watcher).await),
+        vec![
+            change("a.txt", ChangeKind::Modified, Some((1, 1))),
+            change("b.txt", ChangeKind::Deleted, Some((0, 1))),
+            change("new.txt", ChangeKind::Added, Some((1, 0))),
+        ]
+    );
+
+    // As in `git diff`, what is checked out or staged no longer shows.
+    git(root, &["checkout", "--", "a.txt", "b.txt"]);
+    git(root, &["add", "new.txt"]);
+    watcher.scan();
+    assert!(files(next(&mut watcher).await).is_empty());
+}
+
+#[tokio::test]
+async fn in_a_repository_the_diff_is_from_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    repository(root, &[("a.txt", "a\nb\n")]);
+    put(&root.join("a.txt"), "a\nB\n");
+    let mut watcher = Watcher::spawn(root.to_owned()).unwrap();
+    watcher.diff(PathBuf::from("a.txt"));
+    match next(&mut watcher).await {
+        ChangesUpdate::Diff { path, diff } => {
+            assert_eq!(path, PathBuf::from("a.txt"));
+            let lines: Vec<_> = diff
+                .unwrap()
+                .hunks
+                .into_iter()
+                .flat_map(|h| h.lines)
+                .collect();
+            assert_eq!(
+                lines,
+                vec![
+                    DiffLine::Context("a".into()),
+                    DiffLine::Removed("b".into()),
+                    DiffLine::Added("B".into()),
+                ]
+            );
+        }
+        other => panic!("not a diff: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn in_a_folder_of_a_repository_only_its_files_show() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    repository(root, &[("top.txt", "t\n"), ("sub/a.txt", "a\n")]);
+    put(&root.join("top.txt"), "T\n");
+    put(&root.join("sub/a.txt"), "A\n");
+    let mut watcher = Watcher::spawn(root.join("sub")).unwrap();
+    watcher.scan();
+    assert_eq!(
+        files(next(&mut watcher).await),
+        vec![change("a.txt", ChangeKind::Modified, Some((1, 1)))]
+    );
+}
+
 /// A watcher of `root` once it took its snapshot.
 async fn watching(root: &Path) -> Watcher {
     let mut watcher = Watcher::spawn(root.to_owned()).unwrap();

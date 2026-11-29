@@ -16,6 +16,7 @@ base64.workspace = true
 clap.workspace = true
 crossterm.workspace = true
 genai.workspace = true
+gix.workspace = true
 harness-core.workspace = true
 harness-sandbox.workspace = true
 ignore.workspace = true

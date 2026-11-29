@@ -151,7 +151,7 @@ impl Snapshot {
             if old.is_some() {
                 seen.insert(path.clone());
             }
-            if old.is_some_and(|old| old.stamp == stamp) {
+            if old.is_some_and(|old| self.unchanged(old, stamp)) {
                 return;
             }
             let reused = known

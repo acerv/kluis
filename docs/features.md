@@ -158,16 +158,22 @@ away from the rest of the system.
   tools are refused. Switch back and send a message to have the plan carried out.
 - `!<command>` runs a shell command as the `bash` tool does, in the sandbox
   when the tools run there, without adding it to the conversation.
-- `/diff` opens a panel on the right: the files the session added,
-  changed or deleted, with the lines added and removed, over the diff of
-  the one selected (Alt+Up/Down, or Ctrl, to select, PgUp/PgDn to scroll
-  it). It follows the changes as the tools run, and works while a prompt
-  runs. The files are compared with a snapshot kl takes at the start, and
-  again on `/new`: no git command runs, so it works outside git
-  repositories too, and leaves out what `.gitignore` lists. The snapshot
-  keeps the text of files up to 1 MiB, 64 MiB in all; larger and binary
-  files show as changed without a diff. While it is open, kl uses the
-  whole screen, and puts the output back in the scrollback once it closes.
+- `/diff` opens a panel on the right: the files added, changed or
+  deleted in the current folder, with the lines added and removed, over
+  the diff of the one selected (Alt+Up/Down, or Ctrl, to select,
+  PgUp/PgDn to scroll it). In a git repository it shows what `git diff`
+  does, the files git does not track yet included: changes made before
+  kl started show, and a `git checkout`, `git add` or `git commit` shows
+  at once. Outside one, the files are compared with a snapshot kl takes
+  at the start, and again on `/new`. While open, it looks at the files
+  every second, whatever changes them, a prompt running or not. It
+  leaves out what `.gitignore` lists. No git command runs: kl reads the
+  repository itself, and nothing its config names, such as filters or
+  hooks, runs; files are compared byte for byte with what git stored.
+  The text of files up to 1 MiB is diffed; larger and binary files show
+  as changed without a diff, as do files over the 64 MiB the snapshot
+  keeps in all. While it is open, kl uses the whole screen, and puts the
+  output back in the scrollback once it closes.
 - `/<skill> [task]` asks the model to use a skill; typing `/` offers them
   with the commands. See [Using skills](#using-skills).
 - `/<command> [args]` sends a prompt template of yours from
@@ -224,7 +230,7 @@ away from the rest of the system.
 ## Undo
 
 Before each prompt, `kl` notes how the files of the project differ from
-the snapshot `/diff` took at the start. `/undo` compares the files with
+a snapshot it takes at the start. `/undo` compares the files with
 that note and puts back every one that changed since: whatever changed
 it, the `edit` and `write` tools, a command of the model, or you in your
 editor meanwhile. So look at the list before you confirm.

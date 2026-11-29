@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Andrea Cervesato <andrea.cervesato@linux.dev>
 
-//! The files of the project the session changed, found by comparing them
-//! with a snapshot taken at the start, on a thread of its own.
+//! The changed files of the project, on a thread of its own: in a git
+//! repository, the ones that differ from its index, as `git diff` shows
+//! them, and the ones git does not track yet; elsewhere, the ones that
+//! differ from a snapshot taken at the start, which `/undo` uses too.
 //!
 //! No git command runs: a repository the model can write to may carry a
 //! config that runs programs on the host. The files are only read, never
@@ -13,16 +15,19 @@ use std::fs::{File, Metadata};
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc as std_mpsc;
+use std::sync::mpsc::{self as std_mpsc, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harness_core::tools::{count_lines, diff_lines, Diff};
 use ignore::WalkBuilder;
 use tokio::sync::{mpsc, oneshot};
 
+mod git;
 mod undo;
 
+use git::GitIndex;
 use undo::Checkpoints;
 pub use undo::{Undo, UndoPlan, MAX_CHECKPOINTS};
 
@@ -37,6 +42,12 @@ pub const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Why the text of a file that cannot be read is not known.
 const UNREADABLE: &str = "cannot be read";
+
+/// Why the text of a file over [`MAX_TEXT_BYTES`] is not known.
+const TOO_LARGE: &str = "too large to diff";
+
+/// How often the files are looked at while followed.
+const RESCAN_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How a file differs from the snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +122,8 @@ struct Entry {
 pub struct Snapshot {
     root: PathBuf,
     files: HashMap<PathBuf, Entry>,
+    /// See [`recent`]: from the start of the snapshot.
+    recent: i64,
 }
 
 impl Snapshot {
@@ -118,13 +131,14 @@ impl Snapshot {
     /// hidden ones and the ones not committed: what `.gitignore` leaves
     /// out is not looked at, even outside a git repository.
     pub fn take(root: &Path) -> Self {
+        let recent = recent();
         let mut files = HashMap::new();
         let mut budget = MAX_SNAPSHOT_BYTES;
         walk(root, |path, stamp| {
             let entry = if stamp.len > MAX_TEXT_BYTES || stamp.len > budget {
                 Entry {
                     stamp,
-                    content: Content::Opaque("too large to diff"),
+                    content: Content::Opaque(TOO_LARGE),
                 }
             } else {
                 let Some((stamp, content)) = read(&root.join(&path)) else {
@@ -140,7 +154,16 @@ impl Snapshot {
         Self {
             root: root.to_owned(),
             files,
+            recent,
         }
+    }
+
+    /// Whether a file still holds what `old` was read with, telling by its
+    /// `stamp` now. Not for one changed while the snapshot was taken, whose
+    /// text is known: it could have changed again since, in the same tick.
+    fn unchanged(&self, old: &Entry, stamp: Stamp) -> bool {
+        old.stamp == stamp
+            && (old.stamp.ctime.0 < self.recent || matches!(old.content, Content::Opaque(_)))
     }
 
     /// The files that differ from the snapshot now.
@@ -152,36 +175,21 @@ impl Snapshot {
             if old.is_some() {
                 seen.insert(path.clone());
             }
-            if old.is_some_and(|old| old.stamp == stamp) {
+            if old.is_some_and(|old| self.unchanged(old, stamp)) {
                 return;
             }
+            // Gone since the walk: left for the next scan.
             let Some((_, new)) = read(&self.root.join(&path)) else {
                 return;
             };
-            let (kind, lines) = match (old.map(|old| &old.content), &new) {
-                (None, Content::Text(new)) => (ChangeKind::Added, Some(count_lines("", new))),
-                (None, Content::Opaque(_)) => (ChangeKind::Added, None),
-                (Some(Content::Text(old)), Content::Text(new)) if old == new => return,
-                (Some(Content::Text(old)), Content::Text(new)) => {
-                    (ChangeKind::Modified, Some(count_lines(old, new)))
-                }
-                (Some(_), _) => (ChangeKind::Modified, None),
-            };
-            files.push(FileChange { path, kind, lines });
+            let old = old.map(|old| &old.content);
+            files.extend(file_change(path, old, Some(&new)));
         });
         // Past the limit, a file not seen may still be there.
         if !truncated {
             for (path, entry) in &self.files {
                 if !seen.contains(path) {
-                    let lines = match &entry.content {
-                        Content::Text(old) => Some(count_lines(old, "")),
-                        Content::Opaque(_) => None,
-                    };
-                    files.push(FileChange {
-                        path: path.clone(),
-                        kind: ChangeKind::Deleted,
-                        lines,
-                    });
+                    files.extend(file_change(path.clone(), Some(&entry.content), None));
                 }
             }
         }
@@ -191,17 +199,48 @@ impl Snapshot {
 
     /// The diff of `path`, relative to the folder, from the snapshot to now.
     pub fn diff(&self, path: &Path) -> Result<Diff, &'static str> {
-        let old = match self.files.get(path).map(|entry| &entry.content) {
-            Some(Content::Text(text)) => text,
-            Some(Content::Opaque(reason)) => return Err(reason),
-            None => "",
-        };
-        let new = match read(&self.root.join(path)) {
-            Some((_, Content::Text(text))) => text,
-            Some((_, Content::Opaque(reason))) => return Err(reason),
-            None => Arc::from(""),
-        };
-        Ok(diff_lines(old, &new))
+        let old = self.files.get(path).map(|entry| &entry.content);
+        let new = read(&self.root.join(path)).map(|(_, content)| content);
+        diff_contents(old, new.as_ref())
+    }
+}
+
+/// The time, in seconds, from which a file whose inode changed may change
+/// again in the same tick of the clock, keeping the same stamp.
+fn recent() -> i64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.unwrap_or_default().as_secs() as i64 - 1
+}
+
+/// How the file at `path` changed from `old` to `new`, `None` standing for
+/// no file: `None` when it holds the same text.
+fn file_change(path: PathBuf, old: Option<&Content>, new: Option<&Content>) -> Option<FileChange> {
+    let kind = match (old, new) {
+        (None, None) => return None,
+        (Some(Content::Text(old)), Some(Content::Text(new))) if old == new => return None,
+        (None, Some(_)) => ChangeKind::Added,
+        (Some(_), None) => ChangeKind::Deleted,
+        (Some(_), Some(_)) => ChangeKind::Modified,
+    };
+    let lines = match (text_of(old), text_of(new)) {
+        (Ok(old), Ok(new)) => Some(count_lines(old, new)),
+        _ => None,
+    };
+    Some(FileChange { path, kind, lines })
+}
+
+/// The diff from `old` to `new`, `None` standing for no file, or why
+/// there is none.
+fn diff_contents(old: Option<&Content>, new: Option<&Content>) -> Result<Diff, &'static str> {
+    Ok(diff_lines(text_of(old)?, text_of(new)?))
+}
+
+/// The text of `content`, empty for no file, or why it is not known.
+fn text_of(content: Option<&Content>) -> Result<&str, &'static str> {
+    match content {
+        None => Ok(""),
+        Some(Content::Text(text)) => Ok(text),
+        Some(Content::Opaque(reason)) => Err(reason),
     }
 }
 
@@ -257,7 +296,7 @@ fn read(path: &Path) -> Option<(Stamp, Content)> {
     }
     let stamp = Stamp::of(&meta);
     if meta.len() > MAX_TEXT_BYTES {
-        return Some((stamp, Content::Opaque("too large to diff")));
+        return Some((stamp, Content::Opaque(TOO_LARGE)));
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     let content = match file
@@ -266,17 +305,25 @@ fn read(path: &Path) -> Option<(Stamp, Content)> {
         .read_to_end(&mut bytes)
     {
         Err(_) => Content::Opaque(UNREADABLE),
-        Ok(_) if bytes.len() as u64 > MAX_TEXT_BYTES => Content::Opaque("too large to diff"),
-        Ok(_) if bytes.contains(&0) => Content::Opaque("binary file"),
-        Ok(_) => match String::from_utf8(bytes) {
-            Ok(text) => Content::Text(text.into()),
-            Err(_) => Content::Opaque("binary file"),
-        },
+        Ok(_) => content_of(&bytes),
     };
     Some((stamp, content))
 }
 
+/// What `bytes`, all a file holds, are as far as they can be diffed.
+fn content_of(bytes: &[u8]) -> Content {
+    if bytes.len() as u64 > MAX_TEXT_BYTES {
+        return Content::Opaque(TOO_LARGE);
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) if !bytes.contains(&0) => Content::Text(text.into()),
+        _ => Content::Opaque("binary file"),
+    }
+}
+
 enum Request {
+    /// Look at the files every [`RESCAN_INTERVAL`], or no longer.
+    Follow(bool),
     Scan,
     Diff(PathBuf),
     /// Remember the files as they are, before the prompt that follows
@@ -300,8 +347,9 @@ enum Request {
 }
 
 /// Takes a [`Snapshot`] of a folder on a thread of its own, then answers
-/// the requests to compare the folder with it. The thread ends once the
-/// watcher is dropped.
+/// the requests to compare the folder with its git index, or with the
+/// snapshot outside a repository. The thread ends once the watcher is
+/// dropped.
 pub struct Watcher {
     requests: std_mpsc::Sender<Request>,
     updates: mpsc::UnboundedReceiver<ChangesUpdate>,
@@ -317,12 +365,20 @@ impl Watcher {
         Ok(Self { requests, updates })
     }
 
-    /// Ask for the changed files.
+    /// Look at the files every [`RESCAN_INTERVAL`] while `on`, telling
+    /// the changed files and the diff asked for last when they change.
+    pub fn follow(&self, on: bool) {
+        let _ = self.requests.send(Request::Follow(on));
+    }
+
+    /// Ask for the changed files, told only when they changed since the
+    /// last time.
     pub fn scan(&self) {
         let _ = self.requests.send(Request::Scan);
     }
 
-    /// Ask for the diff of `path`.
+    /// Ask for the diff of `path`, told only when it changed since the
+    /// last time.
     pub fn diff(&self, path: PathBuf) {
         let _ = self.requests.send(Request::Diff(path));
     }
@@ -378,21 +434,46 @@ impl Watcher {
 
 /// Answer `pending` requests until the watcher is dropped, the requests
 /// queued meanwhile at once: the ones about checkpoints in order, then a
-/// scan and the diff asked for last.
+/// scan and the diff asked for last. While followed, scan without being
+/// asked too.
 fn serve(
     root: &Path,
     pending: &std_mpsc::Receiver<Request>,
     tx: &mpsc::UnboundedSender<ChangesUpdate>,
 ) {
     let snapshot = Snapshot::take(root);
+    let mut index = GitIndex::open(root);
     let mut checkpoints = Checkpoints::default();
-    while let Ok(first) = pending.recv() {
-        let mut scan = false;
-        let mut diff = None;
-        for request in std::iter::once(first).chain(pending.try_iter()) {
+    let mut follow = false;
+    // The file whose diff was asked for last, kept up to date with scans.
+    let mut diff_path = None;
+    let (mut sent_files, mut sent_diff) = (None, None);
+    // When to look again while followed, however many requests come.
+    let mut next_scan = Instant::now();
+    loop {
+        let first = if follow {
+            let wait = next_scan.saturating_duration_since(Instant::now());
+            match pending.recv_timeout(wait) {
+                Ok(request) => Some(request),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        } else {
+            match pending.recv() {
+                Ok(request) => Some(request),
+                Err(_) => return,
+            }
+        };
+        let mut scan = follow && Instant::now() >= next_scan;
+        let mut diff = false;
+        for request in first.into_iter().chain(pending.try_iter()) {
             match request {
+                Request::Follow(on) => follow = on,
                 Request::Scan => scan = true,
-                Request::Diff(path) => diff = Some(path),
+                Request::Diff(path) => {
+                    diff_path = Some(path);
+                    diff = true;
+                }
                 Request::Checkpoint {
                     messages,
                     tag,
@@ -413,14 +494,38 @@ fn serve(
                 Request::Forget { all } => checkpoints.forget(all),
             }
         }
-        if scan && tx.send(snapshot.changes()).is_err() {
-            return;
+        if scan {
+            let files = index.as_mut().and_then(GitIndex::changes);
+            let files = files.unwrap_or_else(|| snapshot.changes());
+            if !send_new(tx, files, &mut sent_files) {
+                return;
+            }
+            next_scan = Instant::now() + RESCAN_INTERVAL;
         }
-        if let Some(path) = diff {
-            let diff = snapshot.diff(&path);
-            if tx.send(ChangesUpdate::Diff { path, diff }).is_err() {
+        if let Some(path) = diff_path.as_ref().filter(|_| scan || diff) {
+            let diff = index.as_ref().and_then(|index| index.diff(path));
+            let diff = diff.unwrap_or_else(|| snapshot.diff(path));
+            let update = ChangesUpdate::Diff {
+                path: path.clone(),
+                diff,
+            };
+            if !send_new(tx, update, &mut sent_diff) {
                 return;
             }
         }
     }
+}
+
+/// Send `update` on `tx` unless it is the one `sent` there last: returns
+/// false once nobody listens.
+fn send_new(
+    tx: &mpsc::UnboundedSender<ChangesUpdate>,
+    update: ChangesUpdate,
+    sent: &mut Option<ChangesUpdate>,
+) -> bool {
+    if sent.as_ref() == Some(&update) {
+        return true;
+    }
+    *sent = Some(update.clone());
+    tx.send(update).is_ok()
 }

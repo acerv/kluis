@@ -529,8 +529,8 @@ impl App {
         self.completion.set_root(root);
     }
 
-    /// Take a snapshot of `root`, for `/diff` to show what the session
-    /// changes there.
+    /// Watch `root`, for `/diff` to show its changes: from the git index,
+    /// or from a snapshot taken now outside a repository.
     pub fn watch_changes(&mut self, root: PathBuf) -> io::Result<()> {
         self.diff.watch(root)
     }
@@ -840,7 +840,6 @@ impl App {
         if self.busy {
             self.spinner = (self.spinner + 1) % SPINNER.len();
         }
-        self.diff.tick(self.active_tool.is_some());
     }
 
     /// Override the elapsed time of the activity and of the prompt (useful

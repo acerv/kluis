@@ -21,9 +21,6 @@ use crate::changes::{ChangeKind, ChangesUpdate, FileChange, Undo, UndoPlan, Watc
 use crate::style::Theme;
 use crate::text::{char_width, fill_row};
 
-/// Spinner ticks between two scans while a tool runs: about 2 seconds.
-const RESCAN_TICKS: u32 = 16;
-
 /// How the panel tells how to use it.
 const HINT: &str = "Alt+↑↓ file · PgUp/PgDn scroll";
 
@@ -41,16 +38,18 @@ pub(crate) struct DiffView {
     diff: Option<(PathBuf, Result<Diff, &'static str>)>,
     /// First diff row shown.
     scroll: usize,
-    ticks: u32,
     /// Diff rows shown, and how many there are, at the last render.
     page: Cell<usize>,
     rows: Cell<usize>,
 }
 
 impl DiffView {
-    /// Take a snapshot of `root` now, to compare its files with later.
+    /// Take a snapshot of `root` now, to compare its files with later
+    /// outside a git repository.
     pub fn watch(&mut self, root: PathBuf) -> io::Result<()> {
-        self.watcher = Some(Watcher::spawn(root.clone())?);
+        let watcher = Watcher::spawn(root.clone())?;
+        watcher.follow(self.open);
+        self.watcher = Some(watcher);
         self.root = Some(root);
         self.files = None;
         self.diff = None;
@@ -73,25 +72,19 @@ impl DiffView {
         self.open
     }
 
+    /// Open or close the panel, which follows the changes while open.
     pub fn toggle(&mut self) {
         self.open = !self.open;
+        if let Some(watcher) = &self.watcher {
+            watcher.follow(self.open);
+        }
         self.refresh();
     }
 
-    /// Look for changes again, when the panel shows them.
+    /// Look for changes now, when the panel shows them.
     pub fn refresh(&self) {
         if let Some(watcher) = self.watcher.as_ref().filter(|_| self.open) {
             watcher.scan();
-        }
-    }
-
-    /// Look for changes now and then while a tool runs.
-    pub fn tick(&mut self, running: bool) {
-        if self.open && running {
-            self.ticks = (self.ticks + 1) % RESCAN_TICKS;
-            if self.ticks == 0 {
-                self.refresh();
-            }
         }
     }
 
@@ -270,7 +263,7 @@ impl DiffView {
 
     fn render_list(&self, frame: &mut Frame<'_>, area: Rect, files: &[FileChange], theme: Theme) {
         if files.is_empty() {
-            let line = Line::styled(" No changes since the session started", theme.muted);
+            let line = Line::styled(" No changes", theme.muted);
             frame.render_widget(Paragraph::new(line), area);
             return;
         }
