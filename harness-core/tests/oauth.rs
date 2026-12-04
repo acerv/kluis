@@ -18,6 +18,7 @@ use genai::resolver::AuthData;
 use harness_core::oauth::anthropic::Anthropic;
 use harness_core::oauth::dpop::DpopKey;
 use harness_core::oauth::flow::{self, Flow, FlowConfig, Login};
+use harness_core::oauth::google::Google;
 use harness_core::oauth::http::{BodyFormat, HttpClient};
 use harness_core::oauth::{OAuthProvider, OAuthStore};
 use harness_core::{Agent, AuthConfig, CredentialSource, RetryPolicy};
@@ -541,7 +542,16 @@ fn provider_names_round_trip() {
     );
     assert_eq!(OAuthProvider::from_adapter(AdapterKind::OpenAI), None);
     let err = "openai".parse::<OAuthProvider>().unwrap_err();
-    assert!(err.contains("expected anthropic"), "{err}");
+    assert!(err.contains("expected anthropic, google"), "{err}");
+
+    assert_eq!("google".parse(), Ok(OAuthProvider::Google));
+    assert_eq!(OAuthProvider::Google.label(), "Google AI plan login");
+    // Only the Interactions API serves a plan.
+    assert_eq!(
+        OAuthProvider::from_adapter(AdapterKind::GeminiIx),
+        Some(OAuthProvider::Google)
+    );
+    assert_eq!(OAuthProvider::from_adapter(AdapterKind::Gemini), None);
 }
 
 #[test]
@@ -923,4 +933,100 @@ async fn api_key_keeps_system_prompt() {
     assert_eq!(system.as_array().unwrap().len(), 1);
     assert_eq!(system[0]["text"], "own prompt");
     assert_eq!(system[0]["cache_control"], json!({"type": "ephemeral"}));
+}
+
+const PLAN_SCOPE: &str = "https://www.googleapis.com/auth/generative-language.peruserquota";
+
+#[tokio::test]
+async fn google_login_needs_an_oauth_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = OAuthStore::load(dir.path().join("oauth.toml")).unwrap();
+    let err = store.start_login(OAuthProvider::Google).await.unwrap_err();
+    assert!(err.to_string().contains("`client_id` under [google]"));
+}
+
+#[tokio::test]
+async fn google_login_opens_the_consent_page_for_the_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = OAuthStore::load(dir.path().join("oauth.toml"))
+        .unwrap()
+        .with_google(Google::new("cid".into(), Some("s3cret".into())));
+    let Login::Callback(login) = store.start_login(OAuthProvider::Google).await.unwrap() else {
+        panic!("expected a callback login");
+    };
+    let url = login.url();
+    assert!(
+        url.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"),
+        "{url}"
+    );
+    assert_eq!(query(url, "client_id").as_deref(), Some("cid"));
+    assert!(query(url, "scope").unwrap().ends_with(PLAN_SCOPE), "{url}");
+    assert_eq!(query(url, "code_challenge_method").as_deref(), Some("S256"));
+    assert_eq!(
+        query(url, "redirect_uri"),
+        Some(format!("http://127.0.0.1:{}/oauth2callback", login.port()))
+    );
+    assert!(!url.contains("s3cret"), "{url}");
+}
+
+#[tokio::test]
+async fn google_login_is_proven_and_saved_with_its_key() {
+    let server = WebServer::start(vec![token_reply()]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("oauth.toml");
+    let flow = FlowConfig {
+        dpop: true,
+        ..config(
+            &server,
+            Flow::Callback {
+                auth_url: "https://auth.example/authorize".into(),
+                port: 0,
+                path: "/oauth2callback".into(),
+            },
+        )
+    };
+    let google = Google::with_flow(flow).with_models(vec!["gemini-4-x".into()]);
+    let store = OAuthStore::load(&path).unwrap().with_google(google);
+
+    let provider = OAuthProvider::Google;
+    let Login::Callback(login) = store.start_login(provider).await.unwrap() else {
+        panic!("expected a callback login");
+    };
+    let (port, state) = (login.port(), query(login.url(), "state").unwrap());
+    let browser = tokio::spawn(async move {
+        browse(port, &format!("/oauth2callback?code=c-1&state={state}")).await
+    });
+    let token = login.finish().await.unwrap();
+    browser.await.unwrap();
+    store.finish_login(provider, &token).await.unwrap();
+
+    checked_proof(&server.requests()[0]);
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.starts_with("[google]\n"), "{saved}");
+    assert!(saved.contains("dpop_key = "), "{saved}");
+    assert_eq!(store.providers(), vec![provider]);
+
+    // Requests go to the plan of the user, with the token alone.
+    let AuthData::RequestOverride { url, headers } = store.auth_data(provider, None).await.unwrap()
+    else {
+        panic!("expected a request override");
+    };
+    assert_eq!(
+        url,
+        "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota"
+    );
+    let headers: Vec<_> = headers.iter().collect();
+    assert_eq!(headers.len(), 1);
+    assert_eq!(headers[0].0, "authorization");
+    assert_eq!(headers[0].1, "Bearer at-1");
+    let auth = store.auth_data(provider, Some("http://127.0.0.1:9/v1/"));
+    let AuthData::RequestOverride { url, .. } = auth.await.unwrap() else {
+        panic!("expected a request override");
+    };
+    assert_eq!(url, "http://127.0.0.1:9/v1/interactions:createPerUserQuota");
+
+    // No endpoint lists the models of a plan: they are the ones given.
+    assert_eq!(store.models(provider, None).await.unwrap(), ["gemini-4-x"]);
+    assert!(store.logout(provider).await.unwrap());
+    assert!(!path.exists());
 }

@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use super::anthropic::Anthropic;
 use super::flow::{self, Login, Token};
+use super::google::Google;
 use super::{OAuthProvider, Provider, Tokens};
 use crate::{private_file, Error};
 
@@ -31,6 +32,8 @@ const MAX_OAUTH_BYTES: usize = 64 * 1024;
 pub(crate) struct OAuthFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) anthropic: Option<Tokens>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) google: Option<Tokens>,
 }
 
 /// Run `$body` with `$p` bound to the [`Provider`] for `$id`.
@@ -39,6 +42,10 @@ macro_rules! with_provider {
         match $id {
             OAuthProvider::Anthropic => {
                 let $p = &$store.anthropic;
+                $body
+            }
+            OAuthProvider::Google => {
+                let $p = &$store.google;
                 $body
             }
         }
@@ -53,6 +60,7 @@ pub struct OAuthStore {
     /// Serializes refreshes within this process.
     refresh: tokio::sync::Mutex<()>,
     anthropic: Anthropic,
+    google: Google,
 }
 
 impl OAuthStore {
@@ -65,12 +73,19 @@ impl OAuthStore {
             file: Mutex::new(file),
             refresh: tokio::sync::Mutex::new(()),
             anthropic: Anthropic::default(),
+            google: Google::default(),
         })
     }
 
     /// Use custom Anthropic login settings.
     pub fn with_anthropic(mut self, anthropic: Anthropic) -> Self {
         self.anthropic = anthropic;
+        self
+    }
+
+    /// Use these Google login settings.
+    pub fn with_google(mut self, google: Google) -> Self {
+        self.google = google;
         self
     }
 
@@ -94,7 +109,7 @@ impl OAuthStore {
     /// Begin a login to `provider`; pass the resulting token to
     /// [`Self::finish_login`].
     pub async fn start_login(&self, provider: OAuthProvider) -> Result<Login, Error> {
-        flow::start(with_provider!(self, provider, |p| p.flow())).await
+        flow::start(with_provider!(self, provider, |p| p.flow())?).await
     }
 
     /// Save the login `token` obtained for `provider`.

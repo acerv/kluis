@@ -72,8 +72,8 @@ impl Provider for Anthropic {
 
     const ID: OAuthProvider = OAuthProvider::Anthropic;
 
-    fn flow(&self) -> &FlowConfig {
-        &self.flow
+    fn flow(&self) -> Result<&FlowConfig, Error> {
+        Ok(&self.flow)
     }
 
     fn slot<'a>(&self, file: &'a mut OAuthFile) -> &'a mut Option<Tokens> {

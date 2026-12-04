@@ -10,6 +10,7 @@
 pub mod anthropic;
 pub mod dpop;
 pub mod flow;
+pub mod google;
 pub mod http;
 mod logins;
 mod store;
@@ -39,15 +40,17 @@ const REFRESH_MARGIN: Duration = Duration::from_secs(300);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OAuthProvider {
     Anthropic,
+    Google,
 }
 
 impl OAuthProvider {
-    pub const ALL: &[Self] = &[Self::Anthropic];
+    pub const ALL: &[Self] = &[Self::Anthropic, Self::Google];
 
     /// Lowercase name, as in `oauth.toml`.
     pub fn name(self) -> &'static str {
         match self {
             Self::Anthropic => "anthropic",
+            Self::Google => "google",
         }
     }
 
@@ -55,6 +58,7 @@ impl OAuthProvider {
     pub fn label(self) -> &'static str {
         match self {
             Self::Anthropic => "Claude Pro/Max login",
+            Self::Google => "Google AI plan login",
         }
     }
 
@@ -62,6 +66,8 @@ impl OAuthProvider {
     pub fn adapter(self) -> AdapterKind {
         match self {
             Self::Anthropic => AdapterKind::Anthropic,
+            // The Interactions API, the only one a plan is served through.
+            Self::Google => AdapterKind::GeminiIx,
         }
     }
 
@@ -194,7 +200,8 @@ pub(crate) trait Provider: Send + Sync {
 
     const ID: OAuthProvider;
 
-    fn flow(&self) -> &FlowConfig;
+    /// Settings of the login, or why it cannot be used.
+    fn flow(&self) -> Result<&FlowConfig, Error>;
 
     /// This provider's table in `oauth.toml`.
     fn slot<'a>(&self, file: &'a mut store::OAuthFile) -> &'a mut Option<Self::Credentials>;
