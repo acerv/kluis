@@ -1030,3 +1030,70 @@ async fn google_login_is_proven_and_saved_with_its_key() {
     assert!(store.logout(provider).await.unwrap());
     assert!(!path.exists());
 }
+
+fn gemini_env_set() -> bool {
+    std::env::var_os("GEMINI_API_KEY").is_some_and(|v| !v.is_empty())
+}
+
+/// `auth` with a Google login saved under `dir`, valid for a day.
+fn with_google_login(auth: AuthConfig, dir: &Path) -> AuthConfig {
+    let path = dir.join("oauth.toml");
+    let saved = format!(
+        "[google]\naccess_token = \"at-g\"\nrefresh_token = \"rt\"\nexpires_at = {}\n",
+        far_future()
+    );
+    write_private(&path, &saved);
+    let store = auth.oauth_store(&path).unwrap();
+    auth.with_oauth(Arc::new(store))
+}
+
+#[tokio::test]
+async fn google_login_serves_the_interactions_api_next_to_the_key() {
+    if gemini_env_set() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let auth = AuthConfig::parse(concat!(
+        "[gemini]\napi_key = \"sk-gemini\"\nendpoint = \"http://127.0.0.1:9/v1\"\n",
+        "[google]\nclient_id = \"cid\"\n",
+        "models = [\"gemini-4-hydrogen\", \"gemini-3.5-flash-lite\"]\n",
+    ))
+    .unwrap();
+    let key_only = auth.configured_adapters();
+    assert!(!key_only.contains(&AdapterKind::GeminiIx), "{key_only:?}");
+
+    let auth = with_google_login(auth, dir.path());
+    let adapters = auth.configured_adapters();
+    assert!(adapters.contains(&AdapterKind::Gemini), "{adapters:?}");
+    assert!(adapters.contains(&AdapterKind::GeminiIx), "{adapters:?}");
+    let source = auth.credential_source(AdapterKind::GeminiIx);
+    assert_eq!(source, CredentialSource::Login(OAuthProvider::Google));
+    assert_eq!(source.to_string(), "Google AI plan login");
+    assert_eq!(
+        auth.credential_source(AdapterKind::Gemini),
+        CredentialSource::AuthToml
+    );
+
+    // The plan serves the Interactions API, at the endpoint of `[gemini]`.
+    let client = auth.client().unwrap();
+    let plan = client.resolve_service_target("gemini-4-hydrogen").await;
+    let AuthData::RequestOverride { url, headers } = plan.unwrap().auth else {
+        panic!("expected a request override");
+    };
+    assert_eq!(url, "http://127.0.0.1:9/v1/interactions:createPerUserQuota");
+    let authorization = headers.iter().find(|(name, _)| *name == "authorization");
+    assert_eq!(authorization.unwrap().1, "Bearer at-g");
+    // The key goes on serving the other models.
+    let keyed = client.resolve_service_target("gemini-3.5-flash").await;
+    assert_eq!(keyed.unwrap().auth.single_key_value().unwrap(), "sk-gemini");
+
+    // The models of `[google]`, named so that they reach the plan.
+    let agent = Agent::with_client(client, "gemini-4-hydrogen").with_oauth(auth.oauth_logins());
+    let list = agent.list_models(&[AdapterKind::GeminiIx]).await;
+    assert!(list.errors.is_empty(), "{:?}", list.errors);
+    let ids: Vec<_> = list.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["gemini_ix::gemini-3.5-flash-lite", "gemini-4-hydrogen"]
+    );
+}

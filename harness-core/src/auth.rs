@@ -8,10 +8,13 @@
 //! `ollama`, `github_copilot`, `genai_1`, …) and accepts `api_key` and/or
 //! `endpoint`. Environment variables still take precedence when set, and an
 //! OAuth login (see [`crate::oauth`]) takes precedence over `api_key`.
+//!
+//! The `google` table is not a provider: it gives the Google login its
+//! OAuth `client_id`, `client_secret` and the `models` it offers.
 
 use std::collections::HashMap;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use genai::adapter::AdapterKind;
@@ -19,8 +22,12 @@ use genai::resolver::{AuthData, Endpoint, ProviderConfig};
 use genai::Client;
 use serde::Deserialize;
 
+use crate::oauth::google::Google;
 use crate::oauth::{OAuthLogins, OAuthProvider, OAuthStore};
 use crate::{private_file, Error};
+
+/// Name of the table setting up the Google login.
+const GOOGLE: &str = OAuthProvider::Google.name();
 
 /// Maximum size of an `auth.toml` file (256 KiB).
 const MAX_AUTH_BYTES: usize = 256 * 1024;
@@ -41,6 +48,77 @@ impl fmt::Debug for ProviderAuth {
             .field("api_key", &self.api_key.as_ref().map(|_| "REDACTED"))
             .field("endpoint", &self.endpoint)
             .finish()
+    }
+}
+
+/// One table of `auth.toml`: a provider, or the Google login.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Table {
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    endpoint: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    client_secret: Option<String>,
+    #[serde(default)]
+    models: Vec<String>,
+}
+
+impl Table {
+    /// Trim the values of the table `name`; none may be empty.
+    fn trimmed(mut self, name: &str) -> Result<Self, String> {
+        for (field, value) in [
+            ("api_key", &mut self.api_key),
+            ("endpoint", &mut self.endpoint),
+            ("client_id", &mut self.client_id),
+            ("client_secret", &mut self.client_secret),
+        ] {
+            if let Some(value) = value {
+                trim(value).ok_or_else(|| format!("{name}.{field}: must not be empty"))?;
+            }
+        }
+        if !self.models.iter_mut().all(|model| trim(model).is_some()) {
+            return Err(format!("{name}.models: must not be empty"));
+        }
+        Ok(self)
+    }
+
+    /// The provider entry the table `name` describes.
+    fn into_provider(self, name: &str) -> Result<ProviderAuth, String> {
+        let table = self.trimmed(name)?;
+        if table.client_id.is_some() || table.client_secret.is_some() || !table.models.is_empty() {
+            return Err(format!(
+                "{name}: `client_id`, `client_secret` and `models` go under [{GOOGLE}]"
+            ));
+        }
+        let mut entry = ProviderAuth {
+            api_key: table.api_key,
+            endpoint: table.endpoint,
+        };
+        if let Some(ep) = entry.endpoint.as_mut().filter(|ep| !ep.ends_with('/')) {
+            ep.push('/');
+        }
+        if entry.api_key.is_none() && entry.endpoint.is_none() {
+            return Err(format!("{name}: expected `api_key` or `endpoint`"));
+        }
+        Ok(entry)
+    }
+
+    /// The Google login the table `name` sets up.
+    fn into_google(self, name: &str) -> Result<Google, String> {
+        let table = self.trimmed(name)?;
+        if table.api_key.is_some() || table.endpoint.is_some() {
+            return Err(format!(
+                "{name}: `api_key` and `endpoint` go under [gemini]"
+            ));
+        }
+        let client_id = table
+            .client_id
+            .ok_or_else(|| format!("{name}: expected `client_id`"))?;
+        Ok(Google::new(client_id, table.client_secret).with_models(table.models))
     }
 }
 
@@ -75,6 +153,8 @@ impl fmt::Display for CredentialSource {
 #[derive(Debug, Clone, Default)]
 pub struct AuthConfig {
     providers: HashMap<AdapterKind, ProviderAuth>,
+    /// The Google login as `[google]` sets it up.
+    google: Google,
     oauth: Option<Arc<OAuthStore>>,
 }
 
@@ -91,42 +171,34 @@ impl AuthConfig {
 
     /// Parse `auth.toml` contents without touching the filesystem.
     pub fn parse(toml_str: &str) -> Result<Self, String> {
-        let raw: HashMap<String, ProviderAuth> = private_file::parse_toml(toml_str)?;
+        let raw: HashMap<String, Table> = private_file::parse_toml(toml_str)?;
         let mut providers = HashMap::with_capacity(raw.len());
-        for (name, mut entry) in raw {
-            let kind = parse_adapter(&name).ok_or_else(|| format!("unknown provider '{name}'"))?;
-            if let Some(key) = &mut entry.api_key {
-                let trimmed = key.trim();
-                if trimmed.is_empty() {
-                    return Err(format!("{name}.api_key: must not be empty"));
-                }
-                if trimmed.len() != key.len() {
-                    *key = trimmed.to_owned();
-                }
-            }
-            if let Some(ep) = &mut entry.endpoint {
-                let trimmed = ep.trim();
-                if trimmed.is_empty() {
-                    return Err(format!("{name}.endpoint: must not be empty"));
-                }
-                if trimmed.len() != ep.len() {
-                    *ep = trimmed.to_owned();
-                }
-                if !ep.ends_with('/') {
-                    ep.push('/');
-                }
-            }
-            if entry.api_key.is_none() && entry.endpoint.is_none() {
-                return Err(format!("{name}: expected `api_key` or `endpoint`"));
-            }
-            if providers.insert(kind, entry).is_some() {
+        let mut google = None;
+        for (name, table) in raw {
+            let duplicate = if name.trim().eq_ignore_ascii_case(GOOGLE) {
+                google.replace(table.into_google(&name)?).is_some()
+            } else {
+                let kind =
+                    parse_adapter(&name).ok_or_else(|| format!("unknown provider '{name}'"))?;
+                providers
+                    .insert(kind, table.into_provider(&name)?)
+                    .is_some()
+            };
+            if duplicate {
                 return Err(format!("duplicate provider '{name}'"));
             }
         }
         Ok(Self {
             providers,
+            google: google.unwrap_or_default(),
             oauth: None,
         })
+    }
+
+    /// The logins saved at `path`, set up as this file says: the Google
+    /// one with the OAuth client and the models of `[google]`.
+    pub fn oauth_store(&self, path: impl Into<PathBuf>) -> Result<OAuthStore, Error> {
+        Ok(OAuthStore::load(path)?.with_google(self.google.clone()))
     }
 
     /// Also authenticate through the logins saved in `oauth`.
@@ -143,6 +215,17 @@ impl AuthConfig {
         self.providers.get(&kind)
     }
 
+    /// The entry serving `kind`: its own, or the one of the adapter it
+    /// shares a provider with.
+    fn entry(&self, kind: AdapterKind) -> Option<&ProviderAuth> {
+        let sibling = match kind {
+            AdapterKind::OpenAIResp => Some(AdapterKind::OpenAI),
+            AdapterKind::GeminiIx => Some(AdapterKind::Gemini),
+            _ => None,
+        };
+        self.get(kind).or_else(|| self.get(sibling?))
+    }
+
     /// Where the credentials of `kind` come from, in the order
     /// [`Self::client`] uses them.
     pub fn credential_source(&self, kind: AdapterKind) -> CredentialSource {
@@ -153,13 +236,7 @@ impl AuthConfig {
         if let Some(provider) = self.oauth_login(kind) {
             return CredentialSource::Login(provider);
         }
-        let sibling = match kind {
-            AdapterKind::OpenAIResp => Some(AdapterKind::OpenAI),
-            AdapterKind::GeminiIx => Some(AdapterKind::Gemini),
-            _ => None,
-        };
-        let entry = self.get(kind).or_else(|| self.get(sibling?));
-        if entry.is_some_and(|e| e.api_key.is_some()) {
+        if self.entry(kind).is_some_and(|e| e.api_key.is_some()) {
             CredentialSource::AuthToml
         } else if env.is_none() || matches!(kind, AdapterKind::Custom(_)) {
             CredentialSource::NotNeeded
@@ -181,7 +258,7 @@ impl AuthConfig {
             .iter()
             .filter_map(|p| {
                 let kind = p.adapter();
-                let endpoint = self.get(kind).and_then(|e| e.endpoint.clone());
+                let endpoint = self.entry(kind).and_then(|e| e.endpoint.clone());
                 Some((self.oauth_login(kind)?, endpoint))
             })
             .collect();
@@ -243,8 +320,11 @@ impl AuthConfig {
                 AdapterKind::OpenAIResp => {
                     !out.contains(&AdapterKind::OpenAI) && self.providers.contains_key(&kind)
                 }
+                // A login makes it a provider of its own, next to the key.
                 AdapterKind::GeminiIx => {
-                    !out.contains(&AdapterKind::Gemini) && self.providers.contains_key(&kind)
+                    self.oauth_login(kind).is_some()
+                        || (!out.contains(&AdapterKind::Gemini)
+                            && self.providers.contains_key(&kind))
                 }
                 _ => {
                     self.providers.contains_key(&kind)
@@ -278,6 +358,15 @@ impl AuthConfig {
         }
         out
     }
+}
+
+/// Trim `value` in place; `None` when nothing is left.
+fn trim(value: &mut String) -> Option<()> {
+    let trimmed = value.trim();
+    if trimmed.len() != value.len() {
+        *value = trimmed.to_owned();
+    }
+    (!value.is_empty()).then_some(())
 }
 
 fn parse_adapter(name: &str) -> Option<AdapterKind> {

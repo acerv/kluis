@@ -47,7 +47,7 @@ impl OAuthProvider {
     pub const ALL: &[Self] = &[Self::Anthropic, Self::Google];
 
     /// Lowercase name, as in `oauth.toml`.
-    pub fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Anthropic => "anthropic",
             Self::Google => "google",

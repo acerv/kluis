@@ -4,6 +4,8 @@
 use std::os::unix::fs::PermissionsExt;
 
 use genai::adapter::AdapterKind;
+use harness_core::oauth::flow::Login;
+use harness_core::oauth::OAuthProvider;
 use harness_core::{Agent, AuthConfig, CredentialSource};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -79,6 +81,52 @@ endpoint = "http://127.0.0.1:8000/v1/"
         .unwrap_err()
         .contains("expected `api_key` or `endpoint`"));
     assert!(AuthConfig::parse("[openai]\nextra = true\n").is_err());
+}
+
+#[tokio::test]
+async fn google_table_sets_up_the_login_and_is_not_a_provider() {
+    let auth = AuthConfig::parse(
+        "[Google]\nclient_id = \" cid \"\nclient_secret = \"s3cret\"\nmodels = [\" gemini-4-x \"]\n",
+    )
+    .unwrap();
+    assert!(auth.is_empty());
+    assert!(auth.get(AdapterKind::Gemini).is_none());
+    assert!(!format!("{auth:?}").contains("s3cret"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = auth.oauth_store(dir.path().join("oauth.toml")).unwrap();
+    let Login::Callback(login) = store.start_login(OAuthProvider::Google).await.unwrap() else {
+        panic!("expected a callback login");
+    };
+    assert!(login.url().contains("client_id=cid&"), "{}", login.url());
+
+    // A secret is not asked for: Google may not issue one some day.
+    AuthConfig::parse("[google]\nclient_id = \"cid\"\n").unwrap();
+    for (text, error) in [
+        (
+            "[google]\nmodels = [\"m\"]\n",
+            "google: expected `client_id`",
+        ),
+        (
+            "[google]\nclient_id = \"cid\"\nmodels = [\"m\", \" \"]\n",
+            "google.models: must not be empty",
+        ),
+        (
+            "[google]\nclient_id = \"cid\"\napi_key = \"k\"\n",
+            "google: `api_key` and `endpoint` go under [gemini]",
+        ),
+        (
+            "[gemini]\napi_key = \"k\"\nclient_id = \"cid\"\n",
+            "gemini: `client_id`, `client_secret` and `models` go under [google]",
+        ),
+        (
+            "[google]\nclient_id = \"a\"\n[GOOGLE]\nclient_id = \"b\"\n",
+            "duplicate provider",
+        ),
+    ] {
+        let err = AuthConfig::parse(text).unwrap_err();
+        assert!(err.contains(error), "{err}");
+    }
 }
 
 #[test]
