@@ -1097,3 +1097,47 @@ async fn google_login_serves_the_interactions_api_next_to_the_key() {
         ["gemini_ix::gemini-3.5-flash-lite", "gemini-4-hydrogen"]
     );
 }
+
+/// Send one prompt to `gemini-4-hydrogen` through `auth` and return the
+/// request the fake server got last; it does not stream, so the prompt
+/// fails.
+async fn sent_to_gemini(auth: AuthConfig, server: &WebServer) -> common::web::Request {
+    let no_retry = RetryPolicy {
+        max_retries: 0,
+        ..RetryPolicy::default()
+    };
+    let mut agent = Agent::with_client(auth.client().unwrap(), "gemini-4-hydrogen")
+        .with_oauth(auth.oauth_logins())
+        .with_retry(no_retry);
+    let _ = agent.prompt("hi", |_| {}).await;
+    server.requests().pop().unwrap()
+}
+
+#[tokio::test]
+async fn google_login_asks_the_plan_not_to_keep_the_turns() {
+    if gemini_env_set() {
+        return;
+    }
+    let server = WebServer::start(vec![(200, json!({})), (200, json!({}))]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let toml = format!(
+        "[gemini]\napi_key = \"sk-gemini\"\nendpoint = \"{}\"\n",
+        server.url("/v1")
+    );
+
+    let auth = with_google_login(AuthConfig::parse(&toml).unwrap(), dir.path());
+    let req = sent_to_gemini(auth, &server).await;
+    assert_eq!(req.path, "/v1/interactions:createPerUserQuota");
+    assert_eq!(req.header("authorization"), Some("Bearer at-g"));
+    assert_eq!(req.header("x-goog-api-key"), None);
+    let body = req.json();
+    assert_eq!(body["model"], "gemini-4-hydrogen");
+    assert_eq!(body["store"], false);
+    assert_eq!(body["stream"], true);
+
+    // With the key, the request is the one genai makes.
+    let req = sent_to_gemini(AuthConfig::parse(&toml).unwrap(), &server).await;
+    assert_eq!(req.path, "/v1/interactions");
+    assert_eq!(req.header("x-goog-api-key"), Some("sk-gemini"));
+    assert_eq!(req.json()["store"], true);
+}

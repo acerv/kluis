@@ -24,6 +24,13 @@ impl Agent {
         self.oauth.as_ref()?.system_prefix(kind)
     }
 
+    /// Whether the provider must be told not to keep the turns: the plan
+    /// of a Google login is served that way, and every request carries
+    /// the whole conversation anyway.
+    fn keeps_no_turn(&self, kind: AdapterKind) -> bool {
+        kind == AdapterKind::GeminiIx && self.oauth.as_ref().is_some_and(|o| o.covers(kind))
+    }
+
     /// Like [`next_turn`](Self::next_turn), retrying failures that may pass
     /// as the [`RetryPolicy`] says.
     pub(super) async fn next_turn_retrying(
@@ -109,6 +116,7 @@ impl Agent {
             system,
             messages,
             tools,
+            store: self.keeps_no_turn(model.adapter_kind).then_some(false),
             ..ChatRequest::default()
         }
     }
