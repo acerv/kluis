@@ -28,7 +28,8 @@ goals instead of only running commands.
 - One short config file, and an option for each setting.
   See [Bundled skills](docs/features.md#bundled-skills).
 - A terminal UI with sessions, diffs, model switching and streaming replies.
-- Any provider supported by `genai`, plus a Claude subscription login.
+- Any provider supported by `genai`, plus Claude and Google AI subscription
+  logins.
 
 K-Luis does neither. Commands run in a `hakoniwa` container, and:
 

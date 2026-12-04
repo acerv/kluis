@@ -134,7 +134,7 @@ Options with a config key take the same values as the key.
 | `-p`, `--print`                |                               | Run the prompt once and exit, with standard input appended when it is not a terminal |
 | `--output-format FORMAT`       |                               | `text`, `json` or `stream`, see [features](features.md); `json` and `stream` imply `--print` |
 | `--output-schema FILE`         |                               | Make the answer a JSON value matching the JSON Schema in this file; implies `--print` |
-| `--login PROVIDER`, `--logout PROVIDER` |                      | Log in to or out of a subscription (`anthropic`), then exit |
+| `--login PROVIDER`, `--logout PROVIDER` |                      | Log in to or out of a subscription (`anthropic`, `google`), then exit |
 | `--apparmor-profile`           |                               | Print an AppArmor profile that lets kl create its sandbox on Ubuntu, then exit, see [sandbox](sandbox.md) |
 | `--install-skills`             |                               | Install the bundled skills in `~/.kluis/skills`, or update the ones you did not change, then exit |
 | `--sandbox-info`               |                               | Print what the sandbox lets commands see and reach with these options and the config file, then exit |
@@ -175,3 +175,30 @@ precedence over `api_key`.
 
 To use a Claude Pro/Max subscription instead of a key, run
 `kl --login anthropic`.
+
+## Google AI plan
+
+`kl --login google` uses a Google AI plan instead of a Gemini API key.
+Google accepts this sign-in only from OAuth clients it approved for it, one
+per application, and `kl` has none of its own. Set a "Desktop app" client
+you may use in `~/.kluis/auth.toml`:
+
+```toml
+[google]
+client_id = "1234-abc.apps.googleusercontent.com"
+client_secret = "GOCSPX-..."
+models = ["gemini-4-hydrogen", "gemini-4-neon"]
+```
+
+The login prints a page to open and waits for the browser to come back to a
+local port, so the browser must run on the same machine.
+
+- Google does not list the models of a plan: `models` names the ones
+  `/model` offers. `--model` takes any other.
+- The plan serves the Interactions API only. Models named `gemini-4...` use
+  it already; name the others with a prefix, as in
+  `gemini_ix::gemini-3.5-flash-lite`.
+- `GEMINI_API_KEY` takes precedence over the login. An `api_key` under
+  `[gemini]` goes on serving the other Gemini models.
+- The Antigravity and Gemini CLI logins do not work here: Google does not
+  allow them outside its own tools.
