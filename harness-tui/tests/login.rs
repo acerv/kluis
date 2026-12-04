@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -41,6 +42,45 @@ fn login_prints_page_and_needs_code() {
     );
     assert!(stderr(&out).contains("login cancelled"), "{}", stderr(&out));
     assert!(!home.path().join(".kluis/oauth.toml").exists());
+}
+
+#[test]
+fn google_login_uses_the_client_of_auth_toml() {
+    let home = tempfile::tempdir().unwrap();
+    let out = run_cli(home.path(), &["--login", "google"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("`client_id` under [google]"),
+        "{}",
+        stderr(&out)
+    );
+
+    let dir = home.path().join(".kluis");
+    std::fs::create_dir_all(&dir).unwrap();
+    let auth = dir.join("auth.toml");
+    std::fs::write(&auth, "[google]\nclient_id = \"my-client\"\n").unwrap();
+    std::fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // It waits for a browser nobody opens: the page is all there is to see.
+    let mut child = kl(home.path())
+        .args(["--login", "google"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let page = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .find(|line| line.starts_with("https://"));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let page = page.expect("a page to open");
+    assert!(
+        page.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"),
+        "{page}"
+    );
+    assert!(page.contains("client_id=my-client&"), "{page}");
+    assert!(page.contains("oauth2callback"), "{page}");
+    assert!(!dir.join("oauth.toml").exists());
 }
 
 #[test]

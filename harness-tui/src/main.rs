@@ -176,7 +176,7 @@ pub struct Args {
     #[arg(long, env = config::ENV, value_name = "PATH")]
     config: Option<PathBuf>,
 
-    /// Log in to a subscription (anthropic), then exit
+    /// Log in to a subscription (anthropic, google), then exit
     #[arg(long, value_name = "PROVIDER", conflicts_with_all = ["logout", "prompt"])]
     login: Option<OAuthProvider>,
 
@@ -343,14 +343,22 @@ fn install_skills() -> Result<ExitCode, Error> {
     Ok(code)
 }
 
-fn oauth_store() -> Result<OAuthStore, Error> {
-    let path = config::oauth_path().ok_or("cannot store logins: HOME is not set")?;
-    OAuthStore::load(path)
+/// What `auth.toml` holds; nothing without the file.
+fn auth_config() -> Result<AuthConfig, Error> {
+    match config::auth_path() {
+        Some(path) => AuthConfig::load(&path),
+        None => Ok(AuthConfig::default()),
+    }
+}
+
+fn oauth_path() -> Result<PathBuf, Error> {
+    config::oauth_path().ok_or_else(|| "cannot store logins: HOME is not set".into())
 }
 
 /// Log in to `provider` and save the login.
 async fn login(provider: OAuthProvider) -> Result<(), Error> {
-    let store = oauth_store()?;
+    // With what `auth.toml` sets up, such as the OAuth client of Google.
+    let store = auth_config()?.oauth_store(oauth_path()?)?;
     let token = match store.start_login(provider).await? {
         Login::Paste(login) => {
             println!(
@@ -399,7 +407,7 @@ async fn login(provider: OAuthProvider) -> Result<(), Error> {
 }
 
 async fn logout(provider: OAuthProvider) -> Result<(), Error> {
-    if oauth_store()?.logout(provider).await? {
+    if OAuthStore::load(oauth_path()?)?.logout(provider).await? {
         println!("Logged out of {provider}.");
     } else {
         println!("Not logged in to {provider}.");
@@ -485,12 +493,10 @@ async fn run(mut args: Args, defaults: Defaults, signals: Signals) -> Result<Exi
         .as_deref()
         .map(harness_tui::code_theme)
         .transpose()?;
-    let mut auth = match config::auth_path() {
-        Some(path) => AuthConfig::load(&path)?,
-        None => AuthConfig::default(),
-    };
+    let mut auth = auth_config()?;
     if let Some(path) = config::oauth_path() {
-        auth = auth.with_oauth(Arc::new(OAuthStore::load(path)?));
+        let store = auth.oauth_store(path)?;
+        auth = auth.with_oauth(Arc::new(store));
     }
     let client = auth.client()?;
     let adapters = auth.configured_adapters();
