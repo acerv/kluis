@@ -8,6 +8,7 @@
 
 use std::error::Error as StdError;
 use std::fmt;
+use std::ops::Deref;
 use std::time::Duration;
 
 use oauth2::basic::{BasicClient, BasicTokenResponse};
@@ -21,12 +22,41 @@ use oauth2::{
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::http::{BodyFormat, HttpClient};
+use super::dpop::DpopKey;
+use super::http::{BodyFormat, HttpClient, HttpError};
 use crate::error::chain;
 use crate::Error;
 
-/// Tokens returned by a successful login or refresh.
-pub type Token = BasicTokenResponse;
+/// Tokens returned by a successful login or refresh, with the DPoP key
+/// they are bound to.
+#[derive(Debug)]
+pub struct Token {
+    response: BasicTokenResponse,
+    dpop: Option<DpopKey>,
+}
+
+impl Token {
+    /// The `response` to a request made through `http`.
+    fn new(response: BasicTokenResponse, http: HttpClient) -> Self {
+        Self {
+            response,
+            dpop: http.into_dpop(),
+        }
+    }
+
+    /// Key that later requests for these tokens must be proven with.
+    pub fn dpop(&self) -> Option<&DpopKey> {
+        self.dpop.as_ref()
+    }
+}
+
+impl Deref for Token {
+    type Target = BasicTokenResponse;
+
+    fn deref(&self) -> &BasicTokenResponse {
+        &self.response
+    }
+}
 
 /// How long a localhost callback login waits for the browser.
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
@@ -74,6 +104,8 @@ pub struct FlowConfig {
     /// providers that expect it.
     pub verifier_as_state: bool,
     pub body: BodyFormat,
+    /// Bind the tokens to a key made for the login (DPoP, RFC 9449).
+    pub dpop: bool,
     pub flow: Flow,
 }
 
@@ -90,6 +122,7 @@ impl fmt::Debug for FlowConfig {
             .field("auth_params", &self.auth_params)
             .field("verifier_as_state", &self.verifier_as_state)
             .field("body", &self.body)
+            .field("dpop", &self.dpop)
             .field("flow", &self.flow)
             .finish()
     }
@@ -114,6 +147,15 @@ impl FlowConfig {
         Ok(client)
     }
 
+    /// Client for token requests, proven with `dpop` when there is one.
+    fn http(&self, dpop: Option<DpopKey>) -> Result<HttpClient, HttpError> {
+        let http = HttpClient::new(self.body)?;
+        Ok(match dpop {
+            Some(key) => http.with_dpop(key),
+            None => http,
+        })
+    }
+
     fn scopes(&self) -> impl Iterator<Item = Scope> + '_ {
         self.scopes.iter().cloned().map(Scope::new)
     }
@@ -129,7 +171,8 @@ pub enum Login {
 
 /// Begin a login with `config`.
 pub async fn start(config: &FlowConfig) -> Result<Login, Error> {
-    let http = HttpClient::new(config.body)?;
+    let dpop = config.dpop.then(DpopKey::generate).transpose()?;
+    let http = config.http(dpop)?;
     match &config.flow {
         Flow::Paste {
             auth_url,
@@ -174,9 +217,14 @@ pub async fn start(config: &FlowConfig) -> Result<Login, Error> {
     }
 }
 
-/// Renew an access token with `refresh_token`.
-pub async fn refresh(config: &FlowConfig, refresh_token: &str) -> Result<Token, Error> {
-    refresh_raw(config, refresh_token)
+/// Renew an access token with `refresh_token`, proving the request with
+/// the `dpop` key the token is bound to, if any.
+pub async fn refresh(
+    config: &FlowConfig,
+    refresh_token: &str,
+    dpop: Option<DpopKey>,
+) -> Result<Token, Error> {
+    refresh_raw(config, refresh_token, dpop)
         .await
         .map_err(token_error)
 }
@@ -185,15 +233,17 @@ pub async fn refresh(config: &FlowConfig, refresh_token: &str) -> Result<Token, 
 pub(crate) async fn refresh_raw(
     config: &FlowConfig,
     refresh_token: &str,
-) -> Result<Token, RequestTokenError<super::http::HttpError, oauth2::basic::BasicErrorResponse>> {
-    let http = HttpClient::new(config.body).map_err(RequestTokenError::Request)?;
+    dpop: Option<DpopKey>,
+) -> Result<Token, RequestTokenError<HttpError, oauth2::basic::BasicErrorResponse>> {
+    let http = config.http(dpop).map_err(RequestTokenError::Request)?;
     let refresh_token = RefreshToken::new(refresh_token.to_owned());
-    config
+    let response = config
         .client()
         .map_err(|e| RequestTokenError::Other(e.to_string()))?
         .exchange_refresh_token(&refresh_token)
         .request_async(&http)
-        .await
+        .await?;
+    Ok(Token::new(response, http))
 }
 
 /// Authorization code request shared by paste and callback logins.
@@ -252,13 +302,15 @@ impl AuthCode {
         if code.is_empty() {
             return Err("login failed: empty authorization code".into());
         }
-        self.client
+        let response = self
+            .client
             .exchange_code(AuthorizationCode::new(code.to_owned()))
             .set_pkce_verifier(self.verifier)
             .add_extra_param("state", expected.clone())
             .request_async(&self.http)
             .await
-            .map_err(token_error)
+            .map_err(token_error)?;
+        Ok(Token::new(response, self.http))
     }
 }
 
@@ -422,11 +474,13 @@ impl DeviceLogin {
 
     /// Poll until the user approves, denies, or the code expires.
     pub async fn finish(self) -> Result<Token, Error> {
-        self.client
+        let response = self
+            .client
             .exchange_device_access_token(&self.details)
             .request_async(&self.http, tokio::time::sleep, None)
             .await
-            .map_err(token_error)
+            .map_err(token_error)?;
+        Ok(Token::new(response, self.http))
     }
 }
 

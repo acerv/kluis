@@ -6,20 +6,24 @@ mod common;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use common::web::WebServer;
+use aws_lc_rs::digest::{digest, SHA256};
+use aws_lc_rs::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_FIXED};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use common::web::{Reply, WebServer};
 use genai::adapter::AdapterKind;
 use genai::resolver::AuthData;
 use harness_core::oauth::anthropic::Anthropic;
-use harness_core::oauth::flow::{self, Flow, FlowConfig, Login, Token};
+use harness_core::oauth::dpop::DpopKey;
+use harness_core::oauth::flow::{self, Flow, FlowConfig, Login};
 use harness_core::oauth::http::{BodyFormat, HttpClient};
 use harness_core::oauth::{OAuthProvider, OAuthStore};
 use harness_core::{Agent, AuthConfig, CredentialSource, RetryPolicy};
-use oauth2::basic::BasicTokenType;
 use oauth2::http::{header::CONTENT_TYPE, Method, Request};
 use oauth2::url::Url;
-use oauth2::{AccessToken, AsyncHttpClient, EmptyExtraTokenFields, RefreshToken, TokenResponse};
+use oauth2::{AsyncHttpClient, TokenResponse};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -46,6 +50,7 @@ fn config(server: &WebServer, flow: Flow) -> FlowConfig {
         auth_params: vec![("code".into(), "true".into())],
         verifier_as_state: false,
         body: BodyFormat::Json,
+        dpop: false,
         flow,
     }
 }
@@ -296,13 +301,16 @@ async fn refresh_sends_refresh_token_and_reports_errors() {
             device_url: server.url("/device"),
         },
     );
-    let token = flow::refresh(&cfg, "rt-0").await.unwrap();
+    let token = flow::refresh(&cfg, "rt-0", None).await.unwrap();
     assert_eq!(token.access_token().secret(), "at-1");
     let body = server.requests()[0].json();
     assert_eq!(body["grant_type"], "refresh_token");
     assert_eq!(body["refresh_token"], "rt-0");
 
-    let err = flow::refresh(&cfg, "rt-0").await.unwrap_err().to_string();
+    let err = flow::refresh(&cfg, "rt-0", None)
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("invalid_grant"), "{err}");
 }
 
@@ -325,13 +333,122 @@ async fn client_secret_is_sent_with_the_client_id() {
     // Not in the page the user opens.
     assert!(!login.url().contains("s3cret"), "{}", login.url());
     login.finish("the-code").await.unwrap();
-    flow::refresh(&cfg, "rt-0").await.unwrap();
+    flow::refresh(&cfg, "rt-0", None).await.unwrap();
 
     for req in server.requests() {
         assert_eq!(req.header("authorization"), None);
         let body = req.json();
         assert_eq!(body["client_id"], "cid");
         assert_eq!(body["client_secret"], "s3cret");
+    }
+}
+
+/// The header and claims of the DPoP `proof` a request carries, once its
+/// signature is found to be made with the key it names.
+fn checked_proof(req: &common::web::Request) -> (Value, Value) {
+    let proof = req.header("dpop").expect("a DPoP proof");
+    let (signed, signature) = proof.rsplit_once('.').unwrap();
+    let decode = |part: &str| URL_SAFE_NO_PAD.decode(part).unwrap();
+    let json = |part: &str| serde_json::from_slice::<Value>(&decode(part)).unwrap();
+    let (header, claims) = signed.split_once('.').unwrap();
+    let (header, claims) = (json(header), json(claims));
+
+    let jwk = &header["jwk"];
+    assert_eq!(jwk["kty"], "EC");
+    assert_eq!(jwk["crv"], "P-256");
+    assert!(jwk.get("d").is_none(), "the private key is in the proof");
+    let mut point = vec![4];
+    point.extend(decode(jwk["x"].as_str().unwrap()));
+    point.extend(decode(jwk["y"].as_str().unwrap()));
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, point)
+        .verify(signed.as_bytes(), &decode(signature))
+        .expect("a proof signed with its key");
+    (header, claims)
+}
+
+fn dpop_config(server: &WebServer) -> FlowConfig {
+    let mut cfg = config(
+        server,
+        Flow::Paste {
+            auth_url: "https://auth.example/authorize".into(),
+            redirect_uri: "https://auth.example/callback".into(),
+        },
+    );
+    cfg.dpop = true;
+    cfg
+}
+
+#[tokio::test]
+async fn dpop_login_proves_token_requests_with_one_key() {
+    let server = WebServer::start(vec![token_reply(), token_reply()]).await;
+    let cfg = dpop_config(&server);
+    let Login::Paste(login) = flow::start(&cfg).await.unwrap() else {
+        panic!("expected a paste login");
+    };
+    let token = login.finish("the-code").await.unwrap();
+    let key = token.dpop().expect("a key with the tokens").encode();
+    assert!(!format!("{token:?}").contains(&key));
+
+    let refreshed = flow::refresh(&cfg, "rt-1", Some(DpopKey::decode(&key).unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(refreshed.dpop().unwrap().encode(), key);
+
+    let requests = server.requests();
+    let (header, claims) = checked_proof(&requests[0]);
+    assert_eq!(header["typ"], "dpop+jwt");
+    assert_eq!(header["alg"], "ES256");
+    assert_eq!(claims["htm"], "POST");
+    assert_eq!(claims["htu"], server.url("/token").as_str());
+    assert!(claims["iat"].as_u64().unwrap() > 1_700_000_000);
+    assert!(claims.get("nonce").is_none());
+    // The code by its hash, as Google wants it.
+    let hash = URL_SAFE_NO_PAD.encode(digest(&SHA256, b"the-code"));
+    assert_eq!(claims["jti"], hash.as_str());
+
+    let (again, refresh) = checked_proof(&requests[1]);
+    assert_eq!(again["jwk"], header["jwk"]);
+    assert_ne!(refresh["jti"], claims["jti"]);
+    assert_eq!(refresh["jti"].as_str().unwrap().len(), 36);
+}
+
+#[tokio::test]
+async fn dpop_proof_is_sent_again_with_the_nonce_asked_for() {
+    let refused = json!({"error": "use_dpop_nonce"});
+    let server = WebServer::serve(vec![
+        Reply {
+            header: Some(("DPoP-Nonce", "n-1")),
+            ..Reply::json(400, &refused)
+        },
+        Reply::json(200, &token_reply().1),
+        // Without a nonce to go on with, the refusal stands.
+        Reply::json(400, &refused),
+    ])
+    .await;
+    let cfg = dpop_config(&server);
+
+    let key = DpopKey::generate().unwrap();
+    let token = flow::refresh(&cfg, "rt-0", Some(key)).await.unwrap();
+    assert_eq!(token.access_token().secret(), "at-1");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    let (first, second) = (checked_proof(&requests[0]), checked_proof(&requests[1]));
+    assert!(first.1.get("nonce").is_none());
+    assert_eq!(second.1["nonce"], "n-1");
+    assert_eq!(second.0["jwk"], first.0["jwk"]);
+    assert_eq!(requests[1].body, requests[0].body);
+
+    let key = DpopKey::generate().unwrap();
+    let err = flow::refresh(&cfg, "rt-0", Some(key)).await.unwrap_err();
+    assert!(err.to_string().contains("use_dpop_nonce"), "{err}");
+    assert_eq!(server.requests().len(), 3);
+}
+
+#[test]
+fn dpop_key_that_is_not_one_is_refused_without_showing_it() {
+    for text in ["not base64 !", "c2VjcmV0LWtleQ=="] {
+        let err = DpopKey::decode(text).unwrap_err().to_string();
+        assert_eq!(err, "invalid login key");
     }
 }
 
@@ -346,7 +463,10 @@ async fn token_response_that_does_not_parse_is_not_shown() {
             device_url: server.url("/device"),
         },
     );
-    let err = flow::refresh(&cfg, "rt-0").await.unwrap_err().to_string();
+    let err = flow::refresh(&cfg, "rt-0", None)
+        .await
+        .unwrap_err()
+        .to_string();
     assert_eq!(err, "invalid token response: unexpected `expires_in`");
 }
 
@@ -369,7 +489,11 @@ async fn http_json_body_converts_form_fields() {
 }
 
 fn anthropic(server: &WebServer) -> Anthropic {
-    Anthropic::new(FlowConfig {
+    Anthropic::new(anthropic_flow(server))
+}
+
+fn anthropic_flow(server: &WebServer) -> FlowConfig {
+    FlowConfig {
         client_id: "cid".into(),
         client_secret: None,
         token_url: server.url("/token"),
@@ -377,11 +501,12 @@ fn anthropic(server: &WebServer) -> Anthropic {
         auth_params: vec![],
         verifier_as_state: true,
         body: BodyFormat::Json,
+        dpop: false,
         flow: Flow::Paste {
             auth_url: "https://auth.example/authorize".into(),
             redirect_uri: "https://auth.example/callback".into(),
         },
-    })
+    }
 }
 
 fn write_private(path: &Path, contents: &str) {
@@ -449,15 +574,16 @@ fn store_load_validates_file() {
 async fn store_saves_login_and_logout_removes_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("kluis/oauth.toml");
-    let store = OAuthStore::load(&path).unwrap();
+    let server = WebServer::start(vec![token_reply()]).await;
+    let store = OAuthStore::load(&path)
+        .unwrap()
+        .with_anthropic(anthropic(&server));
 
-    let mut token = Token::new(
-        AccessToken::new("at-1".into()),
-        BasicTokenType::Bearer,
-        EmptyExtraTokenFields {},
-    );
-    token.set_refresh_token(Some(RefreshToken::new("rt-1".into())));
-    token.set_expires_in(Some(&Duration::from_secs(3600)));
+    let login = store.start_login(OAuthProvider::Anthropic).await.unwrap();
+    let Login::Paste(login) = login else {
+        panic!("expected a paste login");
+    };
+    let token = login.finish("the-code").await.unwrap();
     store
         .finish_login(OAuthProvider::Anthropic, &token)
         .await
@@ -486,6 +612,42 @@ async fn store_saves_login_and_logout_removes_it() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("not logged in to anthropic"), "{err}");
+}
+
+#[tokio::test]
+async fn store_saves_the_dpop_key_and_refreshes_with_it() {
+    let (status, mut short) = token_reply();
+    short["expires_in"] = json!(1);
+    let server = WebServer::start(vec![(status, short), token_reply()]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("oauth.toml");
+    let flow = FlowConfig {
+        dpop: true,
+        ..anthropic_flow(&server)
+    };
+    let store = OAuthStore::load(&path)
+        .unwrap()
+        .with_anthropic(Anthropic::new(flow));
+
+    let provider = OAuthProvider::Anthropic;
+    let Login::Paste(login) = store.start_login(provider).await.unwrap() else {
+        panic!("expected a paste login");
+    };
+    let token = login.finish("the-code").await.unwrap();
+    store.finish_login(provider, &token).await.unwrap();
+    let key = token.dpop().unwrap().encode();
+    let saved = |path: &Path| std::fs::read_to_string(path).unwrap();
+    assert!(saved(&path).contains(&format!("dpop_key = \"{key}\"")));
+    assert!(!format!("{store:?}").contains(&key));
+
+    // About to expire: the next use renews the token, with the same key.
+    assert_eq!(store.access_token(provider).await.unwrap(), "at-1");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].json()["grant_type"], "refresh_token");
+    let (login, refresh) = (checked_proof(&requests[0]), checked_proof(&requests[1]));
+    assert_eq!(refresh.0["jwk"], login.0["jwk"]);
+    assert!(saved(&path).contains(&format!("dpop_key = \"{key}\"")));
 }
 
 #[tokio::test]

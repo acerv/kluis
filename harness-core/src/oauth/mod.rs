@@ -8,6 +8,7 @@
 //! refreshes them when they expire.
 
 pub mod anthropic;
+pub mod dpop;
 pub mod flow;
 pub mod http;
 mod logins;
@@ -26,6 +27,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
+use dpop::DpopKey;
 use flow::{FlowConfig, Token};
 pub use logins::OAuthLogins;
 pub use store::OAuthStore;
@@ -104,6 +106,9 @@ pub struct Tokens {
     /// Expiry as seconds since the Unix epoch; `None` never expires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
+    /// Key the tokens are bound to, when the login uses DPoP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpop_key: Option<String>,
 }
 
 impl fmt::Debug for Tokens {
@@ -115,6 +120,7 @@ impl fmt::Debug for Tokens {
                 &self.refresh_token.as_ref().map(|_| "REDACTED"),
             )
             .field("expires_at", &self.expires_at)
+            .field("dpop_key", &self.dpop_key.as_ref().map(|_| "REDACTED"))
             .finish()
     }
 }
@@ -132,6 +138,7 @@ impl Tokens {
             expires_at: token
                 .expires_in()
                 .map(|d| now().saturating_add(d.as_secs())),
+            dpop_key: token.dpop().map(DpopKey::encode),
         }
     }
 
@@ -155,7 +162,10 @@ impl Tokens {
         let Some(refresh_token) = &self.refresh_token else {
             return Err(expired(provider));
         };
-        match flow::refresh_raw(flow, refresh_token).await {
+        // A key that does not read cannot prove anything any more.
+        let dpop = self.dpop_key.as_deref().map(DpopKey::decode).transpose();
+        let dpop = dpop.map_err(|_| expired(provider))?;
+        match flow::refresh_raw(flow, refresh_token, dpop).await {
             Ok(token) => Ok(Self::from_token(&token, Some(refresh_token))),
             Err(RequestTokenError::ServerResponse(resp))
                 if *resp.error() == BasicErrorResponseType::InvalidGrant =>

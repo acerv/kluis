@@ -51,6 +51,7 @@ impl Default for Anthropic {
             auth_params: vec![("code".into(), "true".into())],
             verifier_as_state: true,
             body: BodyFormat::Json,
+            dpop: false,
             flow: Flow::Paste {
                 auth_url: AUTH_URL.into(),
                 redirect_uri: REDIRECT_URI.into(),

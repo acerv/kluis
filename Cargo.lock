@@ -1827,6 +1827,8 @@ dependencies = [
 name = "harness-core"
 version = "1.2.1"
 dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
  "chrono",
  "encoding_rs",
  "fnv",

@@ -28,6 +28,7 @@ fn page() -> Reply {
     Reply {
         status: 200,
         content_type: "text/plain",
+        header: None,
         body: b"hello".to_vec(),
     }
 }

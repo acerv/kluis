@@ -39,7 +39,20 @@ impl Request {
 pub struct Reply {
     pub status: u16,
     pub content_type: &'static str,
+    /// One more header, with its value.
+    pub header: Option<(&'static str, &'static str)>,
     pub body: Vec<u8>,
+}
+
+impl Reply {
+    pub fn json(status: u16, body: &Value) -> Self {
+        Self {
+            status,
+            content_type: "application/json",
+            header: None,
+            body: body.to_string().into_bytes(),
+        }
+    }
 }
 
 pub struct WebServer {
@@ -50,11 +63,9 @@ pub struct WebServer {
 impl WebServer {
     /// Serve `replies` (status, JSON body) in order; then answer 500.
     pub async fn start(replies: Vec<(u16, Value)>) -> Self {
-        let replies = replies.into_iter().map(|(status, body)| Reply {
-            status,
-            content_type: "application/json",
-            body: body.to_string().into_bytes(),
-        });
+        let replies = replies
+            .iter()
+            .map(|(status, body)| Reply::json(*status, body));
         Self::serve(replies.collect()).await
     }
 
@@ -70,6 +81,7 @@ impl WebServer {
                 let reply = replies.pop_front().unwrap_or(Reply {
                     status: 500,
                     content_type: "text/plain",
+                    header: None,
                     body: Vec::new(),
                 });
                 serve(stream, reply, &log).await;
@@ -121,8 +133,12 @@ async fn serve(stream: TcpStream, reply: Reply, log: &Mutex<Vec<Request>>) -> Op
         body: String::from_utf8(raw).ok()?,
     });
 
+    let header = reply
+        .header
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .unwrap_or_default();
     let head = format!(
-        "HTTP/1.1 {} X\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        "HTTP/1.1 {} X\r\ncontent-type: {}\r\n{header}content-length: {}\r\nconnection: close\r\n\r\n",
         reply.status,
         reply.content_type,
         reply.body.len()

@@ -15,6 +15,7 @@ fn reply(content_type: &'static str, body: impl Into<Vec<u8>>) -> Reply {
     Reply {
         status: 200,
         content_type,
+        header: None,
         body: body.into(),
     }
 }

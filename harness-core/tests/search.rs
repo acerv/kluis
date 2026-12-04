@@ -15,6 +15,7 @@ fn reply(status: u16, content_type: &'static str, body: impl Into<Vec<u8>>) -> R
     Reply {
         status,
         content_type,
+        header: None,
         body: body.into(),
     }
 }
