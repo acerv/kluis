@@ -194,7 +194,7 @@ async fn callback_login_receives_browser_redirect() {
         panic!("expected a callback login");
     };
     let port = login.port();
-    let redirect = format!("http://localhost:{port}/cb");
+    let redirect = format!("http://127.0.0.1:{port}/cb");
     assert_eq!(query(login.url(), "redirect_uri"), Some(redirect.clone()));
     let state = query(login.url(), "state").unwrap();
 

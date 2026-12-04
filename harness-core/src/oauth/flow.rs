@@ -116,7 +116,9 @@ pub async fn start(config: &FlowConfig) -> Result<Login, Error> {
         } => {
             let listener = TcpListener::bind(("127.0.0.1", *port)).await?;
             let port = listener.local_addr()?.port();
-            let redirect_uri = format!("http://localhost:{port}{path}");
+            // The address, as RFC 8252 asks: `localhost` may resolve to
+            // one the listener is not bound to.
+            let redirect_uri = format!("http://127.0.0.1:{port}{path}");
             let code = AuthCode::new(config, http, auth_url, redirect_uri)?;
             Ok(Login::Callback(CallbackLogin {
                 code,
