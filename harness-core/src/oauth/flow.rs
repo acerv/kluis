@@ -7,14 +7,16 @@
 //! do; finishing it yields a [`Token`]. [`refresh`] renews a token later.
 
 use std::error::Error as StdError;
+use std::fmt;
 use std::time::Duration;
 
 use oauth2::basic::{BasicClient, BasicTokenResponse};
 use oauth2::url::{form_urlencoded, Url};
 use oauth2::{
-    AuthUrl, AuthorizationCode, ClientId, CsrfToken, DeviceAuthorizationUrl, EndpointNotSet,
-    EndpointSet, ErrorResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RefreshToken,
-    RequestTokenError, Scope, StandardDeviceAuthorizationResponse, TokenUrl,
+    AuthType, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
+    DeviceAuthorizationUrl, EndpointNotSet, EndpointSet, ErrorResponse, PkceCodeChallenge,
+    PkceCodeVerifier, RedirectUrl, RefreshToken, RequestTokenError, Scope,
+    StandardDeviceAuthorizationResponse, TokenUrl,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -58,9 +60,12 @@ pub enum Flow {
 }
 
 /// Provider settings for a login.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FlowConfig {
     pub client_id: String,
+    /// Secret sent with `client_id`, for providers issuing one to
+    /// installed apps, which cannot keep it.
+    pub client_secret: Option<String>,
     pub token_url: String,
     pub scopes: Vec<String>,
     /// Extra parameters added to the authorization URL.
@@ -72,6 +77,24 @@ pub struct FlowConfig {
     pub flow: Flow,
 }
 
+impl fmt::Debug for FlowConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FlowConfig")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "REDACTED"),
+            )
+            .field("token_url", &self.token_url)
+            .field("scopes", &self.scopes)
+            .field("auth_params", &self.auth_params)
+            .field("verifier_as_state", &self.verifier_as_state)
+            .field("body", &self.body)
+            .field("flow", &self.flow)
+            .finish()
+    }
+}
+
 type AuthCodeClient =
     BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
 type DeviceClient =
@@ -81,8 +104,14 @@ type TokenClient =
 
 impl FlowConfig {
     fn client(&self) -> Result<TokenClient, Error> {
-        Ok(BasicClient::new(ClientId::new(self.client_id.clone()))
-            .set_token_uri(TokenUrl::new(self.token_url.clone())?))
+        let mut client = BasicClient::new(ClientId::new(self.client_id.clone()))
+            .set_token_uri(TokenUrl::new(self.token_url.clone())?)
+            // Next to `client_id`, where it goes without a secret too.
+            .set_auth_type(AuthType::RequestBody);
+        if let Some(secret) = &self.client_secret {
+            client = client.set_client_secret(ClientSecret::new(secret.clone()));
+        }
+        Ok(client)
     }
 
     fn scopes(&self) -> impl Iterator<Item = Scope> + '_ {

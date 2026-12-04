@@ -40,6 +40,7 @@ fn token_reply() -> (u16, Value) {
 fn config(server: &WebServer, flow: Flow) -> FlowConfig {
     FlowConfig {
         client_id: "cid".into(),
+        client_secret: None,
         token_url: server.url("/token"),
         scopes: vec!["a".into(), "b".into()],
         auth_params: vec![("code".into(), "true".into())],
@@ -306,6 +307,35 @@ async fn refresh_sends_refresh_token_and_reports_errors() {
 }
 
 #[tokio::test]
+async fn client_secret_is_sent_with_the_client_id() {
+    let server = WebServer::start(vec![token_reply(), token_reply()]).await;
+    let mut cfg = config(
+        &server,
+        Flow::Paste {
+            auth_url: "https://auth.example/authorize".into(),
+            redirect_uri: "https://auth.example/callback".into(),
+        },
+    );
+    cfg.client_secret = Some("s3cret".into());
+    assert!(!format!("{cfg:?}").contains("s3cret"));
+
+    let Login::Paste(login) = flow::start(&cfg).await.unwrap() else {
+        panic!("expected a paste login");
+    };
+    // Not in the page the user opens.
+    assert!(!login.url().contains("s3cret"), "{}", login.url());
+    login.finish("the-code").await.unwrap();
+    flow::refresh(&cfg, "rt-0").await.unwrap();
+
+    for req in server.requests() {
+        assert_eq!(req.header("authorization"), None);
+        let body = req.json();
+        assert_eq!(body["client_id"], "cid");
+        assert_eq!(body["client_secret"], "s3cret");
+    }
+}
+
+#[tokio::test]
 async fn token_response_that_does_not_parse_is_not_shown() {
     let (status, mut reply) = token_reply();
     reply["expires_in"] = json!("at-2");
@@ -341,6 +371,7 @@ async fn http_json_body_converts_form_fields() {
 fn anthropic(server: &WebServer) -> Anthropic {
     Anthropic::new(FlowConfig {
         client_id: "cid".into(),
+        client_secret: None,
         token_url: server.url("/token"),
         scopes: vec!["a".into()],
         auth_params: vec![],

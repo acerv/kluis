@@ -44,6 +44,7 @@ impl Default for Anthropic {
     fn default() -> Self {
         Self::new(FlowConfig {
             client_id: CLIENT_ID.into(),
+            client_secret: None,
             token_url: TOKEN_URL.into(),
             scopes: SCOPES.iter().map(|&s| s.into()).collect(),
             // Ask the callback page to show the code for pasting.
