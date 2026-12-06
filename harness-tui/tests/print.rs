@@ -289,6 +289,42 @@ fn signal_ends_the_prompts_read_from_standard_input() {
     assert_eq!(status.code(), Some(128 + libc::SIGTERM), "{status:?}");
 }
 
+#[test]
+fn signal_ends_the_wait_for_a_prompt_on_standard_input() {
+    let home = tempdir();
+    let mut child = kl(home.path())
+        .args(["--no-sandbox", "-p", "summarize"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Kept open: standard input never ends.
+    let _stdin = child.stdin.take();
+    wait_for_handler(&child, libc::SIGTERM);
+
+    kill(&child, libc::SIGTERM);
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(128 + libc::SIGTERM), "{status:?}");
+}
+
+/// Wait until `child` catches `signal`.
+fn wait_for_handler(child: &std::process::Child, signal: i32) {
+    let status = format!("/proc/{}/status", child.id());
+    for _ in 0..1000 {
+        let caught = std::fs::read_to_string(&status)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("SigCgt:"))
+            .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+            .unwrap_or(0);
+        if caught & (1 << (signal - 1)) != 0 {
+            return;
+        }
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("signal {signal} is never caught");
+}
+
 /// The session files saved for the only folder `kl` ran in under `home`.
 fn session_files(home: &TempDir) -> Vec<std::path::PathBuf> {
     let sessions = home.path().join(".kluis/sessions");
