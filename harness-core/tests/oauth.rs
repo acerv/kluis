@@ -339,9 +339,13 @@ async fn http_json_body_converts_form_fields() {
 }
 
 fn anthropic(server: &WebServer) -> Anthropic {
+    anthropic_at(server.url("/token"))
+}
+
+fn anthropic_at(token_url: String) -> Anthropic {
     Anthropic::new(FlowConfig {
         client_id: "cid".into(),
-        token_url: server.url("/token"),
+        token_url,
         scopes: vec!["a".into()],
         auth_params: vec![],
         verifier_as_state: true,
@@ -503,6 +507,21 @@ async fn store_keeps_a_token_that_still_works_when_refreshing_fails() {
     let err = store.access_token(OAuthProvider::Anthropic).await;
     assert!(err.is_err());
     assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn store_keeps_a_token_that_still_works_when_the_server_hangs() {
+    // Takes connections, never answers.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let anthropic = anthropic_at(format!("http://127.0.0.1:{port}/token"));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("oauth.toml");
+    write_private(&path, &tokens("at-0", "rt-0", far_future() - 86_400 + 120));
+    let store = OAuthStore::load(&path).unwrap().with_anthropic(anthropic);
+
+    let token = store.access_token(OAuthProvider::Anthropic).await;
+    assert_eq!(token.unwrap(), "at-0");
 }
 
 #[tokio::test]

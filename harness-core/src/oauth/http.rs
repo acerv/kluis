@@ -5,11 +5,19 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
 
 use oauth2::http::header::{HeaderValue, CONTENT_TYPE};
 use oauth2::url::form_urlencoded;
 use oauth2::{AsyncHttpClient, HttpClientError, HttpRequest, HttpResponse};
 use serde_json::{Map, Value};
+
+/// Longest wait for a connection to the server.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Longest wait for a whole request: a refresh holds the lock of
+/// `oauth.toml` meanwhile, which other `kl` processes wait for.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Error returned by [`HttpClient`].
 pub type HttpError = HttpClientError<reqwest::Error>;
@@ -35,6 +43,8 @@ impl HttpClient {
     pub fn new(body: BodyFormat) -> Result<Self, HttpError> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(Box::new)?;
         Ok(Self { client, body })
