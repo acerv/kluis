@@ -135,6 +135,9 @@ impl App {
         } else if let Some(tool) = &self.active_tool {
             format_running_tool(tool, self.verbose, self.theme, &mut head);
             wrap_lines(&self.tool_preview.render_lines(self.theme.muted), width)
+        } else if !self.tool_preview.is_empty() {
+            // Of calls running together, which show once all end.
+            wrap_lines(&self.tool_preview.render_lines(self.theme.muted), width)
         } else if self.verbose && !self.live_reasoning.is_empty() {
             let line = Line::styled(self.live_reasoning.clone(), self.theme.reasoning);
             wrap_lines(&[line], width)
@@ -257,7 +260,7 @@ impl App {
                 format!("{} ", SPINNER[self.spinner]),
                 self.theme.status_accent,
             )];
-            let label = if self.active_tool.is_some() {
+            let label = if self.running() {
                 "Running"
             } else if self.is_thinking {
                 "Thinking"
