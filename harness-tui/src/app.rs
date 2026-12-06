@@ -912,6 +912,8 @@ impl App {
                 self.finish_markdown(Some(&text));
             }
             AgentUpdate::TurnEnd(usage) => {
+                // The tool calls of the turn run now.
+                self.flush_reasoning();
                 self.usage += usage;
                 self.prompt_output += usage.output;
                 self.context = usage.prompt();
