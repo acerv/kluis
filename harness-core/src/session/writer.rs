@@ -239,6 +239,7 @@ fn write_compacted(path: &Path, tmp: &mut File, messages: &[ChatMessage]) -> io:
         "diff" => entry.answers(&calls),
         _ => true,
     })?;
+    let messages = messages.iter().map(without_images).collect();
     write_entry(&mut out, &SessionEntryRef::Compact { messages })?;
     out.flush()
 }
@@ -289,7 +290,7 @@ enum SessionEntryRef<'a> {
         message: &'a ChatMessage,
     },
     Compact {
-        messages: &'a [ChatMessage],
+        messages: Vec<Cow<'a, ChatMessage>>,
     },
     Diff {
         call_id: &'a str,

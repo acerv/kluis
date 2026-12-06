@@ -481,6 +481,35 @@ fn images_are_left_out_of_the_file() {
 }
 
 #[test]
+fn images_are_left_out_of_a_compaction() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path(), cwd.path());
+    let mut writer = store.create("deepseek-chat");
+    writer
+        .append_messages(&[ChatMessage::user("first")])
+        .unwrap();
+
+    // As /retry and /undo save the history kept in memory.
+    let image = ContentPart::Binary(genai::chat::Binary::from_base64(
+        "image/png",
+        "QUJDREVGR0g=",
+        None,
+    ));
+    let message = ChatMessage::user(MessageContent::from_parts(vec![
+        ContentPart::Text("see".to_owned()),
+        image,
+    ]));
+    writer.append_compact(&[message]).unwrap();
+
+    let file = std::fs::read_to_string(writer.path()).unwrap();
+    assert!(!file.contains("QUJDREVGR0g="), "{file}");
+    let loaded = store.latest().unwrap().expect("saved session");
+    let content = &loaded.messages[0].content;
+    assert_eq!(content.texts(), ["see", "[image not saved]"]);
+}
+
+#[test]
 fn compaction_rewrites_the_file_without_the_replaced_messages() {
     let root = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
