@@ -191,3 +191,21 @@ fn sandbox_info_takes_no_prompt() {
     let out = run_cli(&["--sandbox-info", "hello"]);
     assert_eq!(out.status.code(), Some(2), "{out:?}");
 }
+
+#[test]
+fn credentials_shown_through_a_relative_path_are_told() {
+    let home = tempdir();
+    std::fs::create_dir(home.path().join(".ssh")).unwrap();
+    let project = home.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let out = kl(home.path())
+        .args(["--sandbox-info", "--allow-read", ".."])
+        .current_dir(&project)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("hold credentials"), "{stderr}");
+    assert!(stderr.contains(".ssh"), "{stderr}");
+}
