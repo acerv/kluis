@@ -537,6 +537,24 @@ fn streaming_lines_thinking_and_tool_diff() {
 }
 
 #[test]
+fn streamed_text_may_render_fewer_lines_than_committed() {
+    // Each second chunk turns lines already shown into fewer: a link
+    // reference definition, and a YAML front matter block.
+    for chunks in [
+        ["# Title\n[foo]:\n", "https://example.com\n"],
+        ["---\n# h1\n# h2\n", "---\n"],
+    ] {
+        let mut app = App::new("model", status(), Theme::new(false));
+        app.start_prompt("hello");
+        for chunk in chunks {
+            app.apply_update(AgentUpdate::TextDelta(chunk.into()));
+        }
+        app.apply_update(AgentUpdate::Text(chunks.concat()));
+        app.finish_prompt(Ok(()));
+    }
+}
+
+#[test]
 fn resize_and_no_color() {
     let mut term = inline_terminal(45, 14);
     let mut app = App::new("model", status(), Theme::new(false));
