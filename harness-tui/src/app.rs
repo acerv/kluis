@@ -340,12 +340,19 @@ impl App {
             // The model names the tool: keep only printable characters.
             let name: String = tool.name.chars().filter(|c| !c.is_control()).collect();
             truncate_width(&format!("Running {name}"), MAX_TITLE_WIDTH)
+        } else if self.running() {
+            "Running".to_owned()
         } else if self.is_thinking {
             "Thinking".to_owned()
         } else {
             "Working".to_owned()
         };
         format!("{TITLE}: {activity}")
+    }
+
+    /// Whether a tool call runs, or calls running together report.
+    fn running(&self) -> bool {
+        self.active_tool.is_some() || !self.tool_preview.is_empty()
     }
 
     /// Whether the output is verbose: tool results in full, and the

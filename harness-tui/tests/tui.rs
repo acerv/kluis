@@ -537,6 +537,35 @@ fn streaming_lines_thinking_and_tool_diff() {
 }
 
 #[test]
+fn calls_running_together_show_their_output() {
+    let mut app = App::new("model", status(), Theme::new(false));
+    app.start_prompt("look around");
+    app.apply_update(AgentUpdate::TurnStart);
+    app.apply_update(AgentUpdate::ReasoningDelta("two tasks".into()));
+    app.apply_update(AgentUpdate::TurnEnd(TokenUsage::default()));
+    let thought = app.take_scrollback();
+    assert!(
+        thought
+            .iter()
+            .any(|l| l.to_string().contains("Thought")),
+        "{thought:?}"
+    );
+
+    // Read-only tasks report before their calls show, once all end.
+    app.apply_update(AgentUpdate::ToolOutput("[1] reading src\n".into()));
+    app.apply_update(AgentUpdate::ToolOutput("[2] reading docs\n".into()));
+    let h = app.viewport_height(80);
+    let mut term = inline_terminal_with(80, 14, h);
+    term.draw(|f| app.render(f)).unwrap();
+    let screen = render_text(&term);
+    assert!(screen.contains("[1] reading src"), "{screen}");
+    assert!(screen.contains("[2] reading docs"), "{screen}");
+    assert!(screen.contains("Running…"), "{screen}");
+    assert!(!screen.contains("Thinking"), "{screen}");
+    assert!(app.title().ends_with("Running"), "{}", app.title());
+}
+
+#[test]
 fn resize_and_no_color() {
     let mut term = inline_terminal(45, 14);
     let mut app = App::new("model", status(), Theme::new(false));

@@ -598,6 +598,10 @@ impl ToolPreview {
         self.cr_pending = false;
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.lines.is_empty() && self.current.is_empty()
+    }
+
     pub(super) fn push(&mut self, chunk: &str) {
         for ch in chunk.chars() {
             match ch {
