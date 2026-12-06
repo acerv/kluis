@@ -29,6 +29,16 @@ pub(crate) fn remote_points(
     found
 }
 
+/// The writable mount points of `mountinfo` on a local filesystem, below
+/// one of the `roots`, as they show in the container.
+pub(crate) fn local_points(roots: &[(&Path, &Path)], mountinfo: &str) -> Vec<PathBuf> {
+    let mut found = points_below(roots, mountinfo, |fstype, read_only| {
+        is_local(fstype) && !read_only
+    });
+    found.sort();
+    found
+}
+
 /// The mount points of `mountinfo` that `keep` takes from their type and
 /// whether they are read-only, strictly below one of the `roots`, as they
 /// show in the container.

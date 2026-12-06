@@ -9,9 +9,10 @@ use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 use indexmap::IndexSet;
+use rustix::fs::{access, Access};
 
 use crate::git::{collect_git, GitScan};
-use crate::mountinfo::{read_mountinfo, remote_points};
+use crate::mountinfo::{local_points, read_mountinfo, remote_points};
 use crate::{Sandbox, SandboxError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -92,7 +93,11 @@ impl Sandbox {
                     .any(|ro| m.path.starts_with(ro) || m.canon.starts_with(ro))
         });
 
-        ordered(shown, ro_paths, masks)
+        let mut mounts = ordered(shown, ro_paths, masks);
+        for path in read_only_submounts(&mounts, &mountinfo) {
+            mounts.insert((path, MountKind::Bind { writable: false }));
+        }
+        mounts
             .into_iter()
             .map(|(path, kind)| {
                 let path = path
@@ -209,6 +214,35 @@ fn ordered(
         mounts.insert((path, kind));
     }
     mounts
+}
+
+/// The local mounts of the host below the read-only binds of `mounts`,
+/// but not below a deeper mount of them: a bind brings them along as they
+/// are, often writable, and making it read-only leaves them so. Each is
+/// bound again, to be made read-only too.
+///
+/// Files only if commands could write them: binding a file opens it for
+/// writing first.
+fn read_only_submounts(mounts: &IndexSet<(PathBuf, MountKind)>, mountinfo: &str) -> Vec<PathBuf> {
+    let read_only = MountKind::Bind { writable: false };
+    let roots: Vec<(&Path, PathBuf)> = mounts
+        .iter()
+        .filter(|(_, kind)| *kind == read_only)
+        .filter_map(|(path, _)| Some((path.as_path(), std::fs::canonicalize(path).ok()?)))
+        .collect();
+    let roots: Vec<(&Path, &Path)> = roots.iter().map(|(p, c)| (*p, c.as_path())).collect();
+    local_points(&roots, mountinfo)
+        .into_iter()
+        .filter(|point| {
+            let closest = mounts
+                .iter()
+                .filter(|(path, _)| point.starts_with(path))
+                .max_by_key(|(path, _)| path.components().count());
+            matches!(closest, Some((path, kind)) if path != point && *kind == read_only)
+                && std::fs::metadata(point)
+                    .is_ok_and(|meta| meta.is_dir() || access(point, Access::WRITE_OK).is_ok())
+        })
+        .collect()
 }
 
 /// Canonical paths and whether they are directories for existing `deny` entries.
