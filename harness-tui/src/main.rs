@@ -473,11 +473,16 @@ fn run_until_signal(runtime: Runtime, args: Args, defaults: Defaults) -> Result<
     Ok(ExitCode::from(128 + signal as u8))
 }
 
-async fn run(mut args: Args, defaults: Defaults, signals: Signals) -> Result<ExitCode, Error> {
+async fn run(mut args: Args, defaults: Defaults, mut signals: Signals) -> Result<ExitCode, Error> {
     let cwd = std::env::current_dir()?;
     let schema = args.output_schema.as_deref().map(read_schema).transpose()?;
     if args.print || args.output_format != OutputFormat::Text || schema.is_some() {
-        args.prompt = vec![read_prompt(&args).await?];
+        // Standard input may never end: a signal stops the wait.
+        let prompt = tokio::select! {
+            prompt = read_prompt(&args) => prompt?,
+            signal = signals.recv() => return Err(format!("stopped by signal {signal}").into()),
+        };
+        args.prompt = vec![prompt];
     }
     // A wrong theme fails now, not only once the terminal UI starts.
     let code_theme = args
