@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Andrea Cervesato <andrea.cervesato@linux.dev>
 
-//! The mounts of the host on a filesystem that could reach the network.
+//! The mounts of the host below the paths a container shows.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -21,29 +21,44 @@ pub(crate) fn remote_points(
     allowed: &[&Path],
     mountinfo: &str,
 ) -> Vec<PathBuf> {
-    // Only the last mount on a path shows: it covers the earlier ones,
-    // e.g. a disk mounted over its automount point.
-    let top: HashMap<&str, &str> = mountinfo.lines().filter_map(mount_point_and_type).collect();
-    let mut found = Vec::new();
-    for (point, _) in top.into_iter().filter(|(_, fstype)| !is_local(fstype)) {
-        let point = PathBuf::from(unescape(point));
-        for (mount, canon) in roots {
-            let Some(rest) = point
-                .strip_prefix(canon)
-                .ok()
-                .filter(|r| !r.as_os_str().is_empty())
-            else {
-                continue;
-            };
-            let shown = mount.join(rest);
-            if !allowed.iter().any(|path| path.starts_with(&shown)) {
-                found.push(shown);
-            }
-        }
-    }
+    let mut found = points_below(roots, mountinfo, |fstype, _| !is_local(fstype));
+    found.retain(|shown| !allowed.iter().any(|path| path.starts_with(shown)));
     // Sorted, a path comes right before the ones below it.
     found.sort();
     found.dedup_by(|below, above| below.starts_with(above));
+    found
+}
+
+/// The mount points of `mountinfo` that `keep` takes from their type and
+/// whether they are read-only, strictly below one of the `roots`, as they
+/// show in the container.
+fn points_below(
+    roots: &[(&Path, &Path)],
+    mountinfo: &str,
+    keep: impl Fn(&str, bool) -> bool,
+) -> Vec<PathBuf> {
+    // Only the last mount on a path shows: it covers the earlier ones,
+    // e.g. a disk mounted over its automount point.
+    let top: HashMap<&str, (&str, bool)> = mountinfo
+        .lines()
+        .filter_map(|line| {
+            let (point, fstype, read_only) = mount_fields(line)?;
+            Some((point, (fstype, read_only)))
+        })
+        .collect();
+    let mut found = Vec::new();
+    for (point, _) in top.into_iter().filter(|(_, (t, ro))| keep(t, *ro)) {
+        let point = PathBuf::from(unescape(point));
+        for (mount, canon) in roots {
+            if let Some(rest) = point
+                .strip_prefix(canon)
+                .ok()
+                .filter(|r| !r.as_os_str().is_empty())
+            {
+                found.push(mount.join(rest));
+            }
+        }
+    }
     found
 }
 
@@ -57,7 +72,7 @@ pub fn remote_filesystem(path: &Path) -> Option<String> {
     let mut holder = None;
     let mut depth = 0;
     // The deepest mount point above `path`, the last one mounted there.
-    for (point, fstype) in mountinfo.lines().filter_map(mount_point_and_type) {
+    for (point, fstype, _) in mountinfo.lines().filter_map(mount_fields) {
         let point = PathBuf::from(unescape(point));
         let point_depth = point.components().count();
         if path.starts_with(&point) && point_depth >= depth {
@@ -68,13 +83,16 @@ pub fn remote_filesystem(path: &Path) -> Option<String> {
     holder.filter(|fstype| !is_local(fstype)).map(str::to_owned)
 }
 
-/// The mount point and filesystem type of a `/proc/self/mountinfo` line.
-fn mount_point_and_type(line: &str) -> Option<(&str, &str)> {
+/// The mount point, filesystem type and whether the mount is read-only,
+/// of a `/proc/self/mountinfo` line.
+fn mount_fields(line: &str) -> Option<(&str, &str, bool)> {
     // Optional fields end with a lone "-"; spaces in paths are escaped.
     let (before, after) = line.split_once(" - ")?;
-    let point = before.split(' ').nth(4)?;
+    let mut fields = before.split(' ').skip(4);
+    let point = fields.next()?;
+    let read_only = fields.next()?.split(',').any(|option| option == "ro");
     let fstype = after.split(' ').next()?;
-    Some((point, fstype))
+    Some((point, fstype, read_only))
 }
 
 /// Whether the kernel serves a filesystem of type `fstype` from a local
