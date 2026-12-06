@@ -330,7 +330,7 @@ pub fn limit_memory(bytes: u64) -> io::Result<()> {
 /// `path` made absolute, as UTF-8.
 fn absolute_utf8(path: &Path) -> Result<String, SandboxError> {
     let error = |e: &dyn fmt::Display| SandboxError::at(path, e);
-    std::path::absolute(path)
+    mounts::absolute(path)
         .map_err(|e| error(&e))?
         .into_os_string()
         .into_string()
