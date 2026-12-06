@@ -90,16 +90,27 @@ pub fn hidden_secrets(shown: &[PathBuf]) -> Vec<PathBuf> {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return Vec::new();
     };
+    let shown: Vec<_> = shown.iter().map(|path| canonical(path)).collect();
     HOME_SECRETS
         .iter()
         .map(|secret| home.join(secret))
         .filter(|secret| {
-            shown
-                .iter()
-                .any(|path| secret.starts_with(path) || path.starts_with(secret))
-                && secret.symlink_metadata().is_ok()
+            let secret = canonical(secret);
+            secret.symlink_metadata().is_ok()
+                && shown
+                    .iter()
+                    .any(|path| secret.starts_with(path) || path.starts_with(&secret))
         })
         .collect()
+}
+
+/// `path` without symlinks, `.` or `..`, to compare it with another one,
+/// however either was given: relative, or through a symlinked `/home`. As
+/// given, made absolute, when it does not exist.
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Processes and threads the sandboxed process and its children may run at once.
@@ -173,11 +184,14 @@ impl Sandbox {
             for secret in HOME_SECRETS {
                 sandbox = sandbox.deny_read(home.join(secret));
             }
+            // Absolute, but through symlinks as given: `$HOME` must exist
+            // in the container at its own path.
+            let absolute = |p: &PathBuf| crate::mounts::absolute(p).unwrap_or_else(|_| p.clone());
             if !options
                 .read
                 .iter()
                 .chain(&options.write)
-                .any(|p| home.starts_with(p))
+                .any(|p| home.starts_with(absolute(p)))
             {
                 sandbox = sandbox.private_dir(home);
             }

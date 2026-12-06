@@ -161,6 +161,21 @@ fn whole_home_can_be_shown_without_secrets() {
     }
 }
 
+#[test]
+fn home_given_another_way_is_shown_too() {
+    let dir = home_folder();
+    let options = Options {
+        read: vec![dir.path().join("..")],
+        ..Options::default()
+    };
+
+    let sandbox = sandbox(&options);
+    let file = dir.path().join("file.txt");
+    assert_eq!(inside(&sandbox, read(&file)).unwrap(), "data");
+    let res = inside(&sandbox, write(&dir.path().join("x"), "x"));
+    assert_eq!(errno(res), EROFS);
+}
+
 /// How many processes the user can have in the sandbox for `options`.
 fn max_processes(options: &Options) -> u64 {
     let out = inside(&sandbox(options), || {
