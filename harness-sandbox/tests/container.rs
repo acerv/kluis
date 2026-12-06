@@ -370,6 +370,43 @@ fn git_stays_read_only_when_only_a_path_below_it_is_allowed() {
 }
 
 #[test]
+fn parent_folder_of_a_shown_one_is_shown() {
+    // As `kl --allow-read ../sibling` in a project.
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let sibling = dir.path().join("sibling");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(&sibling).unwrap();
+    fs::write(sibling.join("file.txt"), "data").unwrap();
+    let sandbox = system()
+        .allow_write(&project)
+        .allow_read(project.join("../sibling"));
+
+    assert_eq!(
+        inside(&sandbox, read(&sibling.join("file.txt"))).unwrap(),
+        "data"
+    );
+    let res = inside(&sandbox, write(&sibling.join("new.txt"), "x"));
+    assert_eq!(errno(res), EROFS);
+}
+
+#[test]
+fn parent_of_a_symlink_is_the_one_of_its_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("other/sub");
+    let work = dir.path().join("work");
+    fs::create_dir_all(&target).unwrap();
+    fs::create_dir(&work).unwrap();
+    fs::write(dir.path().join("other/file.txt"), "other").unwrap();
+    std::os::unix::fs::symlink(&target, work.join("link")).unwrap();
+    let sandbox = system().allow_read(work.join("link/.."));
+
+    let other = dir.path().join("other/file.txt");
+    assert_eq!(inside(&sandbox, read(&other)).unwrap(), "other");
+    assert_eq!(errno(inside(&sandbox, list(&work))), ENOENT);
+}
+
+#[test]
 fn kept_read_only_protects_symlink_in_writable_subfolder() {
     let (dir, _) = folder();
     let (_outside, real) = folder();

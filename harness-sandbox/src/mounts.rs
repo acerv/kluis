@@ -462,10 +462,25 @@ fn closest_ancestor(mounts: &[(PathBuf, bool)], path: &Path) -> Option<(PathBuf,
 /// `path` made absolute, if it exists and is UTF-8.
 pub(crate) fn checked(path: &Path) -> Result<PathBuf, SandboxError> {
     let error = |e: &dyn fmt::Display| SandboxError::at(path, e);
-    let path = std::path::absolute(path).map_err(|e| error(&e))?;
+    let path = absolute(path).map_err(|e| error(&e))?;
     std::fs::metadata(&path).map_err(|e| error(&e))?;
     if path.to_str().is_none() {
         return Err(error(&"not UTF-8"));
     }
     Ok(path)
+}
+
+/// `path` made absolute, without `..`: up to the last one, it is resolved
+/// as the kernel does, after the symlink before it. Kept, a `..` would
+/// make the path seem below the folder it leaves, and land the mount
+/// elsewhere in the container.
+pub(crate) fn absolute(path: &Path) -> std::io::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    let parts: Vec<Component> = path.components().collect();
+    let Some(last) = parts.iter().rposition(|c| *c == Component::ParentDir) else {
+        return Ok(path);
+    };
+    let head: PathBuf = parts[..=last].iter().collect();
+    let tail: PathBuf = parts[last + 1..].iter().collect();
+    Ok(std::fs::canonicalize(head)?.join(tail))
 }
