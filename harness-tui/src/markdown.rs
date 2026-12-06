@@ -202,7 +202,8 @@ impl MarkdownStream {
                 PrefixState::InFence | PrefixState::OpenBlock => lines.len().saturating_sub(1),
                 PrefixState::ClosedBlock => lines.len(),
             };
-            let split = safe_len.clamp(self.committed, lines.len());
+            // A longer prefix may render fewer lines than were committed.
+            let split = safe_len.max(self.committed).min(lines.len());
             let mut tail = lines.split_off(split);
             if split > self.committed {
                 out.extend(lines.drain(self.committed..));
