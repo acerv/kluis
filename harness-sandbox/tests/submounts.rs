@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use common::{inside, list, read, system, write};
+use common::{errno, inside, list, read, system, write};
 use harness_sandbox::{remote_filesystem, GitGuard};
 
 /// Set in the test that re-runs itself in a user and mount namespace.
@@ -298,6 +298,43 @@ fn local_mount_is_shown() {
         let out = inside(&sandbox, read(&drive.join("file.txt")));
         assert_eq!(out.unwrap(), "local");
     });
+}
+
+#[test]
+fn local_mount_below_a_read_only_folder_is_read_only() {
+    in_namespace("local_mount_below_a_read_only_folder_is_read_only", |dir| {
+        let (dir, drive) = home(dir);
+        mount_tmpfs(&drive);
+        let inner = drive.join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        mount_tmpfs(&inner);
+        let sandbox = system().allow_read(&dir);
+
+        for path in [
+            dir.join("new.txt"),
+            drive.join("new.txt"),
+            inner.join("new.txt"),
+        ] {
+            let res = inside(&sandbox, write(&path, "x"));
+            assert_eq!(errno(res), libc::EROFS, "{}", path.display());
+        }
+    });
+}
+
+#[test]
+fn local_mount_below_a_writable_folder_stays_writable() {
+    in_namespace(
+        "local_mount_below_a_writable_folder_stays_writable",
+        |dir| {
+            let (dir, drive) = home(dir);
+            mount_tmpfs(&drive);
+            let sandbox = system().allow_read(&dir).allow_write(&drive);
+
+            inside(&sandbox, write(&drive.join("new.txt"), "x")).unwrap();
+            let res = inside(&sandbox, write(&dir.join("new.txt"), "x"));
+            assert_eq!(errno(res), libc::EROFS);
+        },
+    );
 }
 
 #[test]
