@@ -391,6 +391,39 @@ async fn undo_puts_the_files_back_as_at_the_checkpoint() {
 }
 
 #[tokio::test]
+async fn undo_keeps_older_files_a_prompt_stopped_ignoring() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    put(&root.join(".gitignore"), ".env\n");
+    put(&root.join(".env"), "SECRET=1\n");
+    let watcher = watching(root).await;
+    // Older than the checkpoint by more than a tick of the file clock.
+    std::thread::sleep(Duration::from_millis(50));
+    watcher.checkpoint(0, 0).await;
+
+    put(&root.join(".gitignore"), "");
+    put(&root.join("new.txt"), "n\n");
+
+    let plan = watcher.undo_plan().await.unwrap();
+    assert_eq!(
+        plan.files,
+        vec![
+            change(".gitignore", ChangeKind::Modified, Some((0, 1))),
+            change("new.txt", ChangeKind::Added, Some((1, 0))),
+        ]
+    );
+    assert_eq!(
+        plan.kept,
+        vec![(PathBuf::from(".env"), "there before the prompt")]
+    );
+    let undo = undo_now(&watcher).await.unwrap();
+    assert!(undo.failed.is_empty(), "{:?}", undo.failed);
+    assert_eq!(text(&root.join(".env")), "SECRET=1\n");
+    assert_eq!(text(&root.join(".gitignore")), ".env\n");
+    assert!(!root.join("new.txt").exists());
+}
+
+#[tokio::test]
 async fn undo_walks_back_one_prompt_at_a_time() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("a.txt");

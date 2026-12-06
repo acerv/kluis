@@ -22,6 +22,7 @@ use std::sync::Arc;
 use harness_core::tools::count_lines;
 use rustix::fs::{openat, unlinkat, AtFlags, Dir, Mode, OFlags, CWD};
 use rustix::io::Errno;
+use rustix::time::{clock_gettime, ClockId};
 
 use super::{read, walk, ChangeKind, Content, Entry, FileChange, Snapshot, MAX_SNAPSHOT_BYTES};
 
@@ -30,6 +31,10 @@ pub const MAX_CHECKPOINTS: usize = 10;
 
 /// Why the text of a file is not in a checkpoint.
 const OVER_BUDGET: &str = "too large to keep";
+
+/// Why a file the checkpoint did not see is not deleted: it is older, so
+/// it was ignored then.
+const NOT_SEEN: &str = "there before the prompt";
 
 /// What the files that differed from the snapshot held: `None` for one
 /// that was gone.
@@ -42,6 +47,8 @@ struct Checkpoint {
     /// What tells the last of them.
     tag: u64,
     delta: Delta,
+    /// When it was taken, by the clock that stamps files.
+    taken: (i64, i64),
 }
 
 /// What putting the files back as at a checkpoint does.
@@ -79,11 +86,14 @@ impl Checkpoints {
         if self.0.len() == MAX_CHECKPOINTS {
             self.0.pop_front();
         }
+        // Before the walk: a file changed meanwhile is newer.
+        let now = clock_gettime(ClockId::RealtimeCoarse);
         let delta = snapshot.delta(self.0.back().map(|last| &last.delta));
         self.0.push_back(Checkpoint {
             messages,
             tag,
             delta,
+            taken: (now.tv_sec, now.tv_nsec),
         });
     }
 
@@ -217,6 +227,10 @@ impl Snapshot {
             let current = self.entry(&now, path);
             let (kind, target) = match (then, current) {
                 (None, None) => continue,
+                (None, Some(current)) if current.stamp.ctime < checkpoint.taken => {
+                    plan.kept.push((path.clone(), NOT_SEEN));
+                    continue;
+                }
                 (None, Some(_)) => (ChangeKind::Added, None),
                 (Some(then), None) => (ChangeKind::Deleted, Some(then)),
                 (Some(then), Some(current)) => {
