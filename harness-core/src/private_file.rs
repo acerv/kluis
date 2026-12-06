@@ -34,13 +34,7 @@ pub(crate) fn sibling(path: &Path, suffix: &str) -> PathBuf {
 /// may hold a key or a token.
 pub(crate) fn parse_toml<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String> {
     toml::from_str(text).map_err(|e: toml::de::Error| {
-        let mut message = String::new();
-        for (i, part) in e.message().split('"').enumerate() {
-            if i > 0 {
-                message.push('"');
-            }
-            message.push_str(if i % 2 == 1 { "..." } else { part });
-        }
+        let message = without_strings(e.message());
         let Some(span) = e.span() else {
             return message;
         };
@@ -49,6 +43,30 @@ pub(crate) fn parse_toml<T: serde::de::DeserializeOwned>(text: &str) -> Result<T
         let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
         format!("line {line}, column {column}: {message}")
     })
+}
+
+/// `message` with each string it quotes, as Rust's `{:?}` writes them,
+/// replaced by `...`.
+fn without_strings(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let (mut quoted, mut escaped) = (false, false);
+    for c in message.chars() {
+        if !quoted {
+            out.push(c);
+            quoted = c == '"';
+        } else if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            out.push_str("...\"");
+            quoted = false;
+        }
+    }
+    if quoted {
+        out.push_str("...");
+    }
+    out
 }
 
 /// Replace the file at `path` with what `write` writes, for the user only

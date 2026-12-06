@@ -87,6 +87,9 @@ fn parse_errors_hide_the_keys() {
         "[anthropic]\napi_key = sk-ant-SECRET\n",
         "[anthropic]\napikey = \"sk-ant-SECRET\"\n",
         "anthropic = \"sk-ant-SECRET\"\n",
+        // Quoted back as "a\"sk-ant-SECRET": the escaped quote ends nothing.
+        "anthropic = 'a\"sk-ant-SECRET'\n",
+        "anthropic = 'a\\\\\"sk-ant-SECRET'\n",
     ] {
         let err = AuthConfig::parse(text).unwrap_err();
         assert!(!err.contains("SECRET"), "{err}");
