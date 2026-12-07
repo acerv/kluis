@@ -33,7 +33,7 @@ gix = { version = "0.91", default-features = false, features = ["index", "sha1"]
 globset = "0.4"
 grep-regex = "0.1"
 grep-searcher = "0.1"
-htmd = "0.6"
+htmd = "0.7"
 hakoniwa = { version = "1.8", features = ["landlock"] }
 ignore = "0.4"
 indexmap = "2"
