@@ -89,8 +89,8 @@ const FIXED_CHROME_ROWS: u16 = 4;
 /// Initial height of the inline viewport (1 live row + 1-row editor + chrome).
 pub const VIEWPORT_HEIGHT: u16 = FIXED_CHROME_ROWS + 2;
 
-/// Rows of the startup logo.
-const LOGO: [&str; 3] = ["█ ▄▀ █", "█▀▄  █", "▀  ▀ ▀▀▀"];
+/// Rows of the startup logo, indented off the terminal's border.
+const LOGO: [&str; 3] = ["  █ ▄▀ █", "  █▀▄  █", "  ▀  ▀ ▀▀▀"];
 
 /// Columns between the logo and the banner text.
 const LOGO_GAP: usize = 3;

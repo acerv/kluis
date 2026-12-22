@@ -1573,10 +1573,10 @@ fn banner_puts_info_next_to_logo() {
         text,
         [
             "",
-            "█ ▄▀ █     kluis v1",
-            "█▀▄  █     openai · no credentials",
-            "▀  ▀ ▀▀▀   sandbox: no sandbox",
-            "           context: no AGENTS.md",
+            "  █ ▄▀ █     kluis v1",
+            "  █▀▄  █     openai · no credentials",
+            "  ▀  ▀ ▀▀▀   sandbox: no sandbox",
+            "             context: no AGENTS.md",
             "",
         ]
     );
@@ -1596,7 +1596,7 @@ fn banner_puts_info_next_to_logo() {
         .iter()
         .map(|l| l.to_string())
         .collect();
-    assert_eq!(text[2..], ["█▀▄  █", "▀  ▀ ▀▀▀", ""]);
+    assert_eq!(text[2..], ["  █▀▄  █", "  ▀  ▀ ▀▀▀", ""]);
 }
 
 #[test]
